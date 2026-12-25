@@ -829,6 +829,14 @@ fn launch(l: &Loaded, paths: &Paths, out: &Path, o: &Options, site: Geo, world: 
                     };
                     let height = g.route.first().map_or(10.0, |w| w[2]);
                     let leader = follow.as_ref().map(|f| (f.leader, height));
+                    let mut extra = avoid::ardupilot_params(&s.avoidance, follow.is_some());
+                    let leaders: std::collections::BTreeSet<NodeId> = s.drone_messages.follow.iter().map(|f| f.leader).collect();
+                    if let Some(place) = leaders.iter().position(|l| *l == id) {
+                        // A leader climbs before it turns for home. Its followers may be waiting on
+                        // the way, at the height of its route.
+                        let top = plans[id as usize - 1].route.iter().map(|r| start.z - r.0.z).fold(10.0, f64::max);
+                        extra.push(("RTL_ALT_M", top + 8.0 * (place + 1) as f64));
+                    }
                     let v = ArduCopter::launch(Launch {
                         paths,
                         id,
@@ -838,7 +846,7 @@ fn launch(l: &Loaded, paths: &Paths, out: &Path, o: &Options, site: Geo, world: 
                         airframe: g.airframe.clone(),
                         params: &g.params,
                         failsafe: g.gcs_failsafe,
-                        extra: avoid::ardupilot_params(&s.avoidance, follow.is_some()),
+                        extra,
                         follow,
                         physics_hz: s.time.physics_hz,
                         seed: s.seed,
