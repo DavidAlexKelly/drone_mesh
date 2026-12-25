@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>DroneMesh</title>
+<style>
+  :root {
+    --sky: #dfe7ec; --panel: #ffffffeb; --ink: #1c2a33; --soft: #566872; --line: #c3cfd6; --accent: #0b6e99;
+    --good: #1476b8; --weak: #c77700; --lost: #c42b3a; --sat: #7a4fb5;
+    color-scheme: light dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --sky: #14202a; --panel: #1b2934ee; --ink: #e6eef2; --soft: #9db0bb; --line: #3a4c58; --accent: #6cc3e8;
+      --good: #5db4f0; --weak: #f0a93b; --lost: #ff6b78; --sat: #b896ee;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--sky); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #scene { position: fixed; inset: 0; }
+  canvas { display: block; }
+  #tags { position: fixed; inset: 0; pointer-events: none; overflow: hidden; }
+  .tag { position: absolute; left: 0; top: 0; font-weight: 600; font-size: 13px; padding: 0 5px; border-radius: 4px; background: var(--panel); color: var(--ink); white-space: nowrap; }
+  .tag.on { background: var(--accent); color: var(--sky); }
+  .tag.crashed { background: var(--lost); color: #fff; }
+  .panel { position: fixed; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  #head { left: 12px; top: 12px; max-width: 300px; }
+  h1 { font-size: 16px; margin: 0 0 2px; }
+  #head p { margin: 0; color: var(--soft); }
+  #key { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 3px; }
+  #key li { display: flex; gap: 8px; align-items: center; }
+  #key i { width: 22px; height: 0; border-top: 3px solid; flex: none; }
+  #info { right: 12px; top: 12px; width: 250px; }
+  #info h2 { font-size: 15px; margin: 0 0 8px; }
+  #info dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin: 0; }
+  #info dt { color: var(--soft); }
+  #info dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+  #dome { display: block; width: 180px; height: 180px; margin: 10px auto 0; }
+  #domekey { color: var(--soft); font-size: 12px; text-align: center; margin: 4px 0 0; }
+  #close { position: absolute; right: 6px; top: 6px; }
+  #bar { left: 12px; right: 12px; bottom: 12px; display: grid; grid-template-columns: auto auto 1fr auto auto; gap: 10px; align-items: center; padding: 8px 12px; }
+  button, select { font: inherit; color: var(--ink); background: transparent; border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; min-height: 32px; cursor: pointer; }
+  select { background: var(--panel); }
+  button:hover { border-color: var(--accent); }
+  button[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--sky); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #play { width: 74px; }
+  #clock { font-variant-numeric: tabular-nums; min-width: 104px; text-align: right; color: var(--soft); }
+  #track { position: relative; height: 32px; }
+  #slide { position: absolute; inset: 0; width: 100%; margin: 0; height: 32px; accent-color: var(--accent); }
+  #marks { position: absolute; left: 8px; right: 8px; top: -3px; height: 8px; pointer-events: none; }
+  #marks b { position: absolute; width: 3px; height: 9px; margin-left: -1px; border-radius: 1px; pointer-events: auto; cursor: pointer; }
+  #log { left: 12px; bottom: 76px; max-width: 420px; padding: 8px 12px; margin: 0; list-style: none; color: var(--ink); font-size: 13px; }
+  #log:empty { display: none; }
+  #log time { color: var(--soft); font-variant-numeric: tabular-nums; margin-right: 8px; }
+  #wait { left: 50%; top: 50%; transform: translate(-50%, -50%); }
+  [hidden] { display: none !important; }
+  @media (max-width: 760px) {
+    #key, #log { display: none; }
+    #info { top: auto; bottom: 120px; width: 220px; }
+    #bar { grid-template-columns: auto auto auto 1fr; }
+    #track { grid-column: 1 / -1; grid-row: 2; }
+  }
+</style>
+</head>
+<body>
+<div id="scene"></div>
+<div id="tags"></div>
+<section class="panel" id="head">
+  <h1 id="name">DroneMesh</h1>
+  <p id="sub">Loading</p>
+  <ul id="key">
+    <li><i style="border-color:var(--good)"></i>Radio link, nearly all arriving</li>
+    <li><i style="border-color:var(--weak)"></i>Radio link losing packets</li>
+    <li><i style="border-color:var(--lost);border-top-style:dashed"></i>Nothing getting through</li>
+    <li id="satkey"><i style="border-color:var(--sat)"></i>Using a satellite</li>
+  </ul>
+</section>
+<section class="panel" id="info" hidden aria-live="off">
+  <button id="close" aria-label="Close details">×</button>
+  <h2 id="who"></h2>
+  <dl id="facts"></dl>
+  <canvas id="dome" width="360" height="360" role="img" aria-label="Satellites above this drone"></canvas>
+  <p id="domekey">Satellites overhead. North is up and the centre is straight above. Large: in use. Hollow: hidden by a building or hill.</p>
+</section>
+<ul class="panel" id="log"></ul>
+<section class="panel" id="wait"><b id="waittext">Preparing the drones…</b></section>
+<section class="panel" id="bar">
+  <button id="play">Pause</button>
+  <select id="speed" aria-label="Playback speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="5">5×</option><option value="10">10×</option><option value="30">30×</option></select>
+  <div id="track"><div id="marks"></div><input id="slide" type="range" min="0" max="1" step="0.1" value="0" aria-label="Time"></div>
+  <span id="clock">0:00 / 0:00</span>
+  <button id="live" aria-pressed="false">Live</button>
+</section>
+<script type="module" src="/view.js"></script>
+</body>
+</html>

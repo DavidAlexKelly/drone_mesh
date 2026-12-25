@@ -1,0 +1,91 @@
+# Ten drones on a circle all fly to the opposite side, so every path meets in the middle.
+schema = 1
+name = "swap-places"
+seed = 1
+duration_s = 240
+
+[drone_messages]
+position_hz = 5
+
+[avoidance]
+method = "agree"
+
+[[vehicles]]
+kind = "arducopter"
+formation = { type = "list", positions = [[100.0, 0.0]] }
+route_from = "site"
+route = [[100.0, 0.0, 40, 3], [-100.0, 0.0, 40]]
+speed_ms = 8
+finish = "land"
+
+[[vehicles]]
+kind = "arducopter"
+formation = { type = "list", positions = [[80.9, 58.8]] }
+route_from = "site"
+route = [[80.9, 58.8, 40, 3], [-80.9, -58.8, 40]]
+speed_ms = 8
+finish = "land"
+
+[[vehicles]]
+kind = "arducopter"
+formation = { type = "list", positions = [[30.9, 95.1]] }
+route_from = "site"
+route = [[30.9, 95.1, 40, 3], [-30.9, -95.1, 40]]
+speed_ms = 8
+finish = "land"
+
+[[vehicles]]
+kind = "arducopter"
+formation = { type = "list", positions = [[-30.9, 95.1]] }
+route_from = "site"
+route = [[-30.9, 95.1, 40, 3], [30.9, -95.1, 40]]
+speed_ms = 8
+finish = "land"
+
+[[vehicles]]
+kind = "arducopter"
+formation = { type = "list", positions = [[-80.9, 58.8]] }
+route_from = "site"
+route = [[-80.9, 58.8, 40, 3], [80.9, -58.8, 40]]
+speed_ms = 8
+finish = "land"
+
+[[vehicles]]
+kind = "arducopter"
+formation = { type = "list", positions = [[-100.0, 0.0]] }
+route_from = "site"
+route = [[-100.0, 0.0, 40, 3], [100.0, 0.0, 40]]
+speed_ms = 8
+finish = "land"
+
+[[vehicles]]
+kind = "arducopter"
+formation = { type = "list", positions = [[-80.9, -58.8]] }
+route_from = "site"
+route = [[-80.9, -58.8, 40, 3], [80.9, 58.8, 40]]
+speed_ms = 8
+finish = "land"
+
+[[vehicles]]
+kind = "arducopter"
+formation = { type = "list", positions = [[-30.9, -95.1]] }
+route_from = "site"
+route = [[-30.9, -95.1, 40, 3], [30.9, 95.1, 40]]
+speed_ms = 8
+finish = "land"
+
+[[vehicles]]
+kind = "arducopter"
+formation = { type = "list", positions = [[30.9, -95.1]] }
+route_from = "site"
+route = [[30.9, -95.1, 40, 3], [-30.9, 95.1, 40]]
+speed_ms = 8
+finish = "land"
+
+[[vehicles]]
+kind = "arducopter"
+formation = { type = "list", positions = [[80.9, -58.8]] }
+route_from = "site"
+route = [[80.9, -58.8, 40, 3], [-80.9, 58.8, 40]]
+speed_ms = 8
+finish = "land"

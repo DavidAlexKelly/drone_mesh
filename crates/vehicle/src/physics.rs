@@ -27,9 +27,17 @@ pub struct Quad {
     pub on_ground: bool,
     /// Has hit something. It stays put with its motors dead.
     pub crashed: bool,
+    /// Crashed in the air, and dropping.
+    pub falling: bool,
     /// What the accelerometer and gyroscope read, noise included.
     pub accel_reading: Vec3,
     pub gyro_reading: Vec3,
+}
+
+/// A dead drone tumbling down: it speeds up to about 20 m/s and loses its sideways speed.
+pub fn fall(v: Vec3, dt: f64) -> Vec3 {
+    let drag = G / 20.0 / 20.0 * v.norm();
+    v + (v3(0.0, 0.0, G) - v * drag) * dt
 }
 
 impl Quad {
@@ -49,6 +57,7 @@ impl Quad {
             used_ah: 0.0,
             on_ground: true,
             crashed: false,
+            falling: false,
             accel_reading: v3(0.0, 0.0, -G),
             gyro_reading: Vec3::ZERO,
             a,
@@ -59,7 +68,10 @@ impl Quad {
     pub fn step(&mut self, pwm: &[u16; 4], wind: Vec3, ground: f64, dt: f64) {
         if self.crashed {
             self.thrust = [0.0; 4];
-            self.vel = Vec3::ZERO;
+            self.falling &= self.pos.z < ground;
+            self.vel = if self.falling { fall(self.vel, dt) } else { Vec3::ZERO };
+            self.pos += self.vel * dt;
+            self.pos.z = self.pos.z.min(ground.max(self.pos.z - self.vel.z * dt));
             self.rate = Vec3::ZERO;
             self.read_sensors(self.att.rotate_inverse(v3(0.0, 0.0, -G)));
             return;

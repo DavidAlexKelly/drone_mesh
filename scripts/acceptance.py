@@ -354,6 +354,216 @@ def orbit_download():
     return "tested against a stand-in server, not CelesTrak itself"
 
 
+TOWN = {"terrain": "terrain.asc", "buildings": "buildings.geojson", "trees": "trees.asc"}
+
+
+def on_town_map():
+    return [f'world.{k}="{ROOT}/maps/stand-in-town/{f}"' for k, f in TOWN.items()] + ["site.latitude=51.50496", "site.longitude=-0.01955"]
+
+
+@test
+def map_from_survey_data():
+    """Survey downloads become a map with towers, trees and ground, and drones fly on it"""
+    import http.server, io, shutil, threading, zipfile
+    from urllib.parse import unquote
+
+    data = ROOT / "crates/world/testdata/town"
+    asked = []
+    z = io.BytesIO()
+    with zipfile.ZipFile(z, "w") as f:
+        f.write(next(data.glob("*.shp")), "OSOpenMapLocal/data/TQ_Building.shp")
+        f.writestr("OSOpenMapLocal/data/TQ_ImportantBuilding.shp", "not this one")
+
+    class Fake(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(unquote(self.path))
+            body = (data / "ground.tif").read_bytes() if "terrain" in self.path else (data / "surface.tif").read_bytes() if "surface" in self.path else z.getvalue()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    for old in ("maps/downloads/stand-in", "maps/stand-in-town"):
+        shutil.rmtree(ROOT / old, ignore_errors=True)
+    server = http.server.HTTPServer(("127.0.0.1", 0), Fake)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = {**os.environ, "DRONEMESH_MAPS": f"http://127.0.0.1:{server.server_port}", "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+    fetch = [EXE, "map", "fetch", "stand-in-town", "--at", "51.50496,-0.01955", "--size", "300"]
+    for _ in range(2):
+        subprocess.run(fetch, env=env, cwd=ROOT, check=True, capture_output=True)
+    server.shutdown()
+    assert len(asked) == 3, f"asked for {asked}"
+    assert "subset=E(5373" in asked[0] and "area=TQ" in asked[2], f"asked for {asked}"
+    drawn = json.loads((ROOT / "maps/stand-in-town/buildings.geojson").read_text())["features"]
+    r = run("04-satellite-backup.toml", "town", *on_town_map(), "world.keep_clear_m=10")
+    crashed = [e for e in r.rows("events") if e["event"] == "crashed"]
+    assert not crashed, f"{crashed}"
+    shown = json.loads((r.dir / "map.json").read_text())
+    assert len(shown["buildings"]) == len(drawn) and shown["trees"], "the run did not use the map"
+    return f"{len(drawn)} roofs; invented data from a stand-in server, not the real services"
+
+
+CITY = """schema = 1
+name = "watched"
+seed = 5
+duration_s = 40
+[ground]
+position = [-60, -60]
+[[vehicles]]
+kind = "path"
+count = 25
+formation = { type = "grid", spacing_m = 20, columns = 5, start = [-60, -60] }
+route = [[40, 30, 25], [0, 0, 30]]
+[world]
+keep_clear_m = 8
+[drone_messages]
+position_hz = 2
+[network]
+backend = "ns3"
+routing = "etx"
+[satellite]
+enabled = true
+system = "starlink"
+gateway = [51.0, -2.0]
+"""
+
+
+@test
+def watching_changes_nothing():
+    """A run watched in the browser gives exactly the same results as one that is not"""
+    import urllib.error, urllib.request
+
+    if not (ROOT / "maps/stand-in-town").is_dir():
+        map_from_survey_data()
+    scene = TMP / "watched.toml"
+    scene.write_text(CITY)
+    sets = [x for s in on_town_map() for x in ("--set", s)]
+    subprocess.run([EXE, "run", scene, "-q", "--out", TMP / "alone", *sets], check=True, cwd=ROOT)
+    env = {**os.environ, "DRONEMESH_NO_BROWSER": "1"}
+    web = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def watch(cmd):
+        """Reads pictures like the page does, then closes the viewer."""
+        p = subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE, text=True, cwd=ROOT)
+        try:
+            address = next(l for l in p.stderr if l.startswith("Viewer:")).split()[1]
+            frames, end = [], time.time() + 120
+            while time.time() < end:
+                r = json.load(web.open(f"{address}/frames?from={len(frames)}"))
+                frames += r["frames"]
+                if r["over"] and len(frames) == r["total"]:
+                    break
+                time.sleep(0.05)
+            assert "<title>" in web.open(address).read().decode() and web.open(f"{address}/three.js").status == 200
+            assert json.load(web.open(f"{address}/map"))["buildings"], "no map"
+            try:
+                web.open(urllib.request.Request(f"{address}/about", headers={"Host": "elsewhere.example"}))
+                raise AssertionError("another website could read the run")
+            except urllib.error.HTTPError as e:
+                assert e.code == 403
+            return frames
+        finally:
+            p.terminate()
+            p.wait()
+
+    live = watch([EXE, "run", scene, "-q", "--view", "--out", TMP / "watched", *sets])
+    for f in ("trajectory.csv", "packets.csv", "events.csv", "round_trips.csv", "encounters.csv"):
+        assert (TMP / "alone" / f).read_bytes() == (TMP / "watched" / f).read_bytes(), f"{f} differs"
+    assert len(live) >= 390 and any(f["l"] for f in live) and any(f.get("s") for f in live), f"{len(live)} pictures"
+    again = watch([EXE, "view", TMP / "watched"])
+    rebuilt = watch([EXE, "view", TMP / "alone"])
+    assert again == live, "the saved pictures differ"
+    assert abs(len(rebuilt) - len(live)) < 5 and any(f["l"] for f in rebuilt), f"{len(rebuilt)} rebuilt pictures"
+    return f"{len(live)} pictures of 25 drones"
+
+
+def meeting(file, name, method, *sets):
+    return run(file, name, f'avoidance.method="{method}"', *sets).summary
+
+
+@test
+def head_on_without_avoidance():
+    """Two drones that fly straight at each other collide when nothing prevents it"""
+    s = meeting("16-head-on.toml", "head-off", "off")["separation"]
+    assert s["collisions"] == 1, f"{s}"
+    return f"closest {s['closest_m']:.1f} m"
+
+
+@test
+def drones_give_way():
+    """Neither way of keeping apart lets the pair collide"""
+    out = []
+    for file in ("16-head-on.toml", "17-crossing.toml"):
+        for method in ("ardupilot", "agree"):
+            s = meeting(file, f"{file[:2]}-{method}", method)["separation"]
+            assert s["collisions"] == 0 and s["avoided"] > 0, f"{file} {method}: {s}"
+            out.append(f"{s['closest_m']:.1f}")
+    return f"closest {', '.join(out)} m"
+
+
+@test
+def ten_drones_swap_places():
+    """Ten drones cross in one place with the agreed rule, and all finish"""
+    s = meeting("18-swap-places.toml", "swap", "agree")
+    assert s["separation"]["collisions"] == 0 and s["drones_completed"] == 10, f"{s['separation']}, {s['drones_completed']} finished"
+    return f"closest {s['separation']['closest_m']:.1f} m, {s['separation']['avoided']} times gave way"
+
+
+@test
+def logger_and_comparison():
+    """The radio logger writes logs that the comparison tool reads, and that tool finds a wrong radio"""
+    import threading
+    from datetime import datetime, timezone
+
+    logs = TMP / "field"
+    logs.mkdir()
+    iw = logs / "iw"  # stands in for the real program, which needs a radio
+    iw.write_text("""#!/bin/sh
+case "$*" in
+  *info) printf '\\tchannel 6 (2437 MHz), width: 20 MHz\\n\\ttxpower 16.00 dBm\\n';;
+  *) printf 'Station 00:00:00:00:00:00 (on lo)\\n\\tinactive time:\\t12 ms\\n\\tsignal:  \\t-47 [-50, -52] dBm\\n';;
+esac
+""")
+    iw.chmod(0o755)
+    gps = logs / "gps"
+    os.mkfifo(gps)
+
+    def sentences():
+        with open(gps, "w") as f:
+            for i in range(45):
+                now = datetime.now(timezone.utc)
+                clock = now.strftime("%H%M%S.%f")[:9]
+                for body in (f"GNRMC,{clock},A,5133.6000,N,00009.6000,W,0.1,,{now:%d%m%y},,,A", f"GNGGA,{clock},5133.{6000 + i},N,00009.6000,W,1,09,1.0,101.0,M,46.0,M,,"):
+                    x = 0
+                    for c in body.encode():
+                        x ^= c
+                    f.write(f"${body}*{x:02X}\r\n")
+                f.flush()
+                time.sleep(0.2)
+
+    feeder = threading.Thread(target=sentences, daemon=True)
+    feeder.start()
+    common = [sys.executable, ROOT / "field/radio_logger.py", "--wifi", "lo", "--to", "127.255.255.255", "--seconds", "11", "--out", logs]
+    env = {**os.environ, "DRONEMESH_IW": str(iw)}
+    both = [subprocess.Popen(common + extra, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            for extra in (["--node", "0", "--at", "51.56,-0.16,100"], ["--node", "1", "--gps", gps])]
+    said = [p.communicate(timeout=60)[0] for p in both]
+    assert all(p.returncode == 0 for p in both), f"the logger failed: {said}"
+    sys.path.insert(0, str(ROOT / "analysis"))
+    import field_test
+
+    nodes = field_test.load(logs)
+    ground, drone = nodes[0], nodes[1]
+    assert 95 < len(drone.sent) < 115 and len(ground.heard) > 90, f"{len(drone.sent)} sent, {len(ground.heard)} heard"
+    assert len(ground.signal) > 20 and ground.signal[0][2] == -47, f"{len(ground.signal)} strengths"
+    assert abs(drone.place[0][1] - 51.56) < 1e-4 and abs(drone.place[0][2] + 0.16) < 1e-6 and drone.place[0][3] == 101, f"position {drone.place[0]}"
+    assert abs(drone.shift) < 0.2, f"clock {drone.shift}"
+    subprocess.run([sys.executable, ROOT / "analysis/field_test.py", "--self-test"], check=True, stdout=subprocess.DEVNULL, cwd=ROOT)
+    return f"{len(ground.heard)} of {len(drone.sent)} packets logged on one computer; no real radio was used"
+
+
 def main():
     words = sys.argv[1:]
     failed = 0

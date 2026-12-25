@@ -309,27 +309,32 @@ def flights(path):
     return check(rows, spec.get("frequency_mhz", 2450), spec.get("power_dbm", 0), Path(path).stem, spec.get("weakest_dbm"))[0]
 
 
-a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-a.add_argument("settings", nargs="?")
-a.add_argument("--self-test", action="store_true")
-a.add_argument("--averages")
-a.add_argument("--columns", nargs="+")
-a.add_argument("--power", type=float, default=0)
-a.add_argument("--frequency", type=float, default=2450)
-o = a.parse_args()
-if o.columns:
-    for p in o.columns:
-        with open(p, newline="") as f:
-            table_ = csv.reader(f)
-            head, first = next(table_), next(table_, [])
-        print(f"\n{p}")
-        for name, value in zip(head, first):
-            print(f"  {name:<30} for example {value}")
-elif o.self_test:
-    sys.exit(not self_test())
-elif o.averages:
-    averages(o.averages, o.frequency, o.power)
-elif o.settings:
-    sys.exit(not flights(o.settings))
-else:
-    a.print_help()
+def main():
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    a.add_argument("settings", nargs="?")
+    a.add_argument("--self-test", action="store_true")
+    a.add_argument("--averages")
+    a.add_argument("--columns", nargs="+")
+    a.add_argument("--power", type=float, default=0)
+    a.add_argument("--frequency", type=float, default=2450)
+    o = a.parse_args()
+    if o.columns:
+        for p in o.columns:
+            with open(p, newline="") as f:
+                table_ = csv.reader(f)
+                head, first = next(table_), next(table_, [])
+            print(f"\n{p}")
+            for name, value in zip(head, first):
+                print(f"  {name:<30} for example {value}")
+    elif o.self_test:
+        sys.exit(not self_test())
+    elif o.averages:
+        averages(o.averages, o.frequency, o.power)
+    elif o.settings:
+        sys.exit(not flights(o.settings))
+    else:
+        a.print_help()
+
+
+if __name__ == "__main__":
+    main()

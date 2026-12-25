@@ -15,6 +15,7 @@ for msg in [
     m.MAVLink_command_ack_message(400, 0),
     m.MAVLink_sys_status_message(S, S, S, 0, 12500, -1, -1, 0, 0, 0, 0, 0, 0),
     m.MAVLink_attitude_message(1000, 0.1, 0.2, 0.3, 0, 0, 0),
+    m.MAVLink_set_position_target_global_int_message(5000, 3, 1, 5, 0x0DC7, 0, 0, 0, 1.5, -2.0, 0.5, 0, 0, 0, 0, 0),
 ]:
     print(msg.pack(w).hex())
     w.seq = (w.seq + 1) % 256

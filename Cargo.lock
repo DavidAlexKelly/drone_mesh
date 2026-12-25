@@ -210,8 +210,10 @@ dependencies = [
  "dm-record",
  "dm-satellite",
  "dm-vehicle",
+ "dm-view",
  "dm-world",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -263,6 +265,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dm-view"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "dm-core",
+ "serde_json",
+]
+
+[[package]]
 name = "dm-world"
 version = "0.2.0"
 dependencies = [
@@ -282,6 +293,8 @@ dependencies = [
  "clap",
  "dm-config",
  "dm-engine",
+ "dm-view",
+ "dm-world",
  "serde_json",
 ]
 

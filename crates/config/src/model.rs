@@ -45,6 +45,10 @@ pub struct Scenario {
     #[serde(default)]
     pub world: WorldCfg,
     #[serde(default)]
+    pub collisions: Collisions,
+    #[serde(default)]
+    pub avoidance: Avoidance,
+    #[serde(default)]
     pub events: Vec<Event>,
     #[serde(default)]
     pub record: RecordCfg,
@@ -182,6 +186,13 @@ pub struct VehicleGroup {
     /// A QGroundControl .waypoints file, used instead of `route`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mission: Option<String>,
+    /// Logged positions to fly through exactly, used instead of `route`. For `path` vehicles. The
+    /// columns are those of a run's trajectory.csv; only time and position are needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<String>,
+    /// Which drone in the track file to copy. Further drones in the group take the next numbers.
+    #[serde(default = "first_drone")]
+    pub track_drone: u16,
     #[serde(default = "default_speed")]
     pub speed_ms: f64,
     #[serde(default = "default_finish")]
@@ -194,6 +205,9 @@ pub struct VehicleGroup {
     pub params: BTreeMap<String, f64>,
     #[serde(default)]
     pub airframe: Airframe,
+}
+fn first_drone() -> u16 {
+    1
 }
 fn one() -> usize {
     1
@@ -467,6 +481,8 @@ settings!(
     DroneMessages {
         /// How often each drone tells its neighbours where it is. 0 for never.
         position_hz: f64 = 0.0,
+        /// Share of these that a drone fails to hear, on top of what the radio loses. For tests.
+        position_loss: f64 = 0.0,
         follow: Vec<Follow> = vec![],
         direct: Vec<Direct> = vec![],
     }
@@ -532,6 +548,19 @@ settings!(
         /// Building outlines as GeoJSON, with a `height` or `building:levels` for each.
         #[serde(skip_serializing_if = "Option::is_none")]
         buildings: Option<String> = None,
+        /// Tree heights above the ground: a grid like `terrain`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        trees: Option<String> = None,
+        /// Loss per metre of leaves, and the most that trees can take. From measurements in mixed
+        /// forest at 2.1 GHz (ITU-R P.833-10, table 1), scaled to 2.4 GHz.
+        tree_loss_db_per_m: f64 = 0.35,
+        tree_loss_max_db: f64 = 36.0,
+        /// Behind buildings, limit the loss to the city-street average of 3GPP TR 38.901, since
+        /// signals also bounce along streets. Off, only bending and walls count, which is harsher.
+        street_reflections: bool = false,
+        /// Lift routes to pass this far above everything below them, and move drones that would
+        /// start in or beside a building to the nearest open place. 0 leaves both as written.
+        keep_clear_m: f64 = 0.0,
         /// Hand-made buildings.
         boxes: Vec<BuildingBox> = vec![],
         /// Height for buildings in the file that do not give one.
@@ -555,6 +584,41 @@ pub struct BuildingBox {
     #[serde(default)]
     pub turn_deg: f64,
 }
+
+settings!(
+    /// Drones hitting each other.
+    Collisions {
+        /// Two drones that touch both crash. Off, they pass through each other.
+        enabled: bool = true,
+        /// They touch when their middles are closer than this.
+        drone_size_m: f64 = 0.5,
+        /// Closer than this counts as a near miss.
+        near_miss_m: f64 = 5.0,
+    }
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Avoid {
+    Off,
+    /// ArduPilot's own avoidance: each drone moves away by itself.
+    Ardupilot,
+    /// A shared rule decides who gives way, and that drone changes height.
+    Agree,
+}
+
+settings!(
+    /// Keeping drones apart, using only the positions they hear over the mesh.
+    Avoidance {
+        method: Avoid = Avoid::Off,
+        /// Act when paths come closer than this, seen from above...
+        distance_m: f64 = 10.0,
+        /// ...and in height...
+        height_m: f64 = 6.0,
+        /// ...within this time.
+        look_ahead_s: f64 = 10.0,
+    }
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -645,14 +709,15 @@ impl Scenario {
         for (i, v) in self.vehicles.iter().enumerate() {
             let at = format!("vehicles.{i}");
             need(
-                v.route.is_empty() != v.mission.is_none(),
-                format!("{at}: give either `route` or `mission`, not both or neither"),
+                !v.route.is_empty() as u8 + v.mission.is_some() as u8 + v.track.is_some() as u8 == 1,
+                format!("{at}: give one of `route`, `mission` or `track`"),
             );
             need(
                 v.route.iter().all(|w| (3..=4).contains(&w.len()) && w[2] > 0.0),
                 format!("{at}.route: each waypoint is [north, east, height] or [north, east, height, wait], with height above 0"),
             );
-            need(v.kind != VehicleKind::Path || v.mission.is_none(), format!("{at}.mission: `path` vehicles only follow `route`"));
+            need(v.kind != VehicleKind::Path || v.mission.is_none(), format!("{at}.mission: `path` vehicles only follow `route` or `track`"));
+            need(v.kind == VehicleKind::Path || v.track.is_none(), format!("{at}.track: only `path` vehicles can copy a track"));
             need(v.speed_ms > 0.0 && v.speed_ms <= 20.0, format!("{at}.speed_ms: use 0 to 20"));
             if let Formation::List { positions } = &v.formation {
                 need(positions.len() >= v.count, format!("{at}.formation.positions: {} given for {} drones", positions.len(), v.count));
@@ -726,6 +791,7 @@ impl Scenario {
         let m = &self.drone_messages;
         need((0.0..=50.0).contains(&m.position_hz), "drone_messages.position_hz: use 0 to 50".into());
         need(m.follow.is_empty() || m.position_hz >= 1.0, "drone_messages.position_hz: following needs at least 1".into());
+        need(chance(m.position_loss), "drone_messages.position_loss: use 0 to 1".into());
         let is_drone = |x: u16| x >= 1 && x as usize <= n;
         let kinds: Vec<VehicleKind> = self.vehicles.iter().flat_map(|v| std::iter::repeat_n(v.kind, v.count)).collect();
         for (i, f) in m.follow.iter().enumerate() {
@@ -748,6 +814,12 @@ impl Scenario {
             need(b.size[0] > 0.0 && b.size[1] > 0.0 && b.height_m > 0.0, format!("world.boxes.{i}: size and height must be above 0"));
         }
         need(self.world.update_m > 0.0 && self.world.wall_loss_db >= 0.0, "world: update_m must be above 0 and wall_loss_db 0 or more".into());
+        need(self.world.tree_loss_db_per_m >= 0.0 && self.world.tree_loss_max_db >= 0.0, "world: tree losses must be 0 or more".into());
+        need(self.world.keep_clear_m >= 0.0, "world.keep_clear_m: must be 0 or more".into());
+        let (c, a) = (&self.collisions, &self.avoidance);
+        need(c.drone_size_m > 0.0 && c.near_miss_m >= c.drone_size_m, "collisions: near_miss_m must be at least drone_size_m, and both above 0".into());
+        need(a.distance_m > 0.0 && a.height_m > 0.0 && (1.0..=60.0).contains(&a.look_ahead_s), "avoidance: distances must be above 0 and look_ahead_s 1 to 60".into());
+        need(a.method == Avoid::Off || m.position_hz >= 1.0, "drone_messages.position_hz: avoidance needs at least 1".into());
         need(self.record.trajectory_hz > 0.0, "record.trajectory_hz: must be above 0".into());
         p
     }

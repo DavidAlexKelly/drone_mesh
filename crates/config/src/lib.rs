@@ -33,6 +33,9 @@ impl Loaded {
     }
 }
 
+/// Maps that `dronemesh map fetch` knows by name.
+pub const KNOWN_MAPS: [&str; 2] = ["canary-wharf", "parliament-hill"];
+
 pub fn load(path: &Path, overrides: &[String]) -> Result<Loaded> {
     let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     let scenario = parse(&text, overrides).with_context(|| format!("problem in {}", path.display()))?;
@@ -40,12 +43,16 @@ pub fn load(path: &Path, overrides: &[String]) -> Result<Loaded> {
     let loaded = Loaded { scenario, dir: dir.canonicalize()? };
     let mut missing = vec![];
     for v in &loaded.scenario.vehicles {
-        missing.extend(v.mission.iter().map(|m| loaded.file(m)).filter(|p| !p.is_file()));
+        missing.extend(v.mission.iter().chain(&v.track).map(|m| loaded.file(m)).filter(|p| !p.is_file()));
     }
     let w = &loaded.scenario.world;
-    missing.extend([&w.terrain, &w.buildings].into_iter().flatten().map(|m| loaded.file(m)).filter(|p| !p.is_file()));
+    missing.extend([&w.terrain, &w.buildings, &w.trees].into_iter().flatten().map(|m| loaded.file(m)).filter(|p| !p.is_file()));
     missing.extend(loaded.scenario.satellite.orbits.iter().map(|m| loaded.file(m)).filter(|p| !p.is_file()));
     if !missing.is_empty() {
+        let place = |p: &PathBuf| p.parent().and_then(|d| d.file_name()).unwrap_or_default().to_string_lossy().to_string();
+        if let Some(name) = missing.iter().map(place).find(|n| KNOWN_MAPS.contains(&n.as_str())) {
+            bail!("the map of {name} has not been made yet. Run: dronemesh map fetch {name}");
+        }
         bail!("files named in the scenario do not exist: {missing:?}");
     }
     Ok(loaded)

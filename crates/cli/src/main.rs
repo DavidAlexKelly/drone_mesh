@@ -1,3 +1,4 @@
+mod map;
 mod orbits;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -43,6 +44,17 @@ enum Cmd {
         instance_base: u16,
         #[arg(long, short)]
         quiet: bool,
+        /// Watch in the browser while it runs
+        #[arg(long)]
+        view: bool,
+    },
+    /// Watch a finished run in the browser
+    View {
+        /// Folder holding the results [default: the latest run]
+        run: Option<PathBuf>,
+        /// Print the address without opening the browser
+        #[arg(long)]
+        no_open: bool,
     },
     /// Check a scenario without running it
     Check {
@@ -67,6 +79,11 @@ enum Cmd {
         jobs: Option<usize>,
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Make a map of a real place from open data
+    Map {
+        #[command(subcommand)]
+        action: map::MapCmd,
     },
     /// Download current orbit data from CelesTrak
     Orbits {
@@ -100,7 +117,7 @@ fn stamp() -> String {
 
 fn real_main() -> Result<()> {
     match Cli::parse().command {
-        Cmd::Run { source, seed, out, instance_base, quiet } => {
+        Cmd::Run { source, seed, out, instance_base, quiet, view } => {
             let mut set = source.set;
             set.extend(seed.map(|s| format!("seed={s}")));
             let l = dm_config::load(&source.scenario, &set)?;
@@ -112,10 +129,29 @@ fn real_main() -> Result<()> {
             if let Ok(v) = std::fs::read(paths.root.join("external/VERSIONS")) {
                 std::fs::write(out.join("versions.txt"), v)?;
             }
-            let s = dm_engine::run(&l, &paths, &out, &Options { instance_base, quiet })?;
+            let board = view.then(|| std::sync::Arc::new(dm_view::Board::default()));
+            if let Some(b) = &board {
+                show(b, true)?;
+            }
+            let s = dm_engine::run(&l, &paths, &out, &Options { instance_base, quiet, board: board.clone() })?;
             if !quiet {
                 print(&s, &out);
             }
+            if let Some(b) = board {
+                b.finish();
+                wait();
+            }
+        }
+        Cmd::View { run, no_open } => {
+            let run = match run {
+                Some(r) => r,
+                None => latest(&Paths::find()?.root.join("runs"))?,
+            };
+            let board = std::sync::Arc::new(dm_view::Board::default());
+            dm_view::load(&run, &board)?;
+            eprintln!("Showing {}", run.display());
+            show(&board, !no_open)?;
+            wait();
         }
         Cmd::Check { source, show } => {
             let l = dm_config::load(&source.scenario, &source.set)?;
@@ -124,6 +160,11 @@ fn real_main() -> Result<()> {
             }
             let s = &l.scenario;
             eprintln!("OK: {}, {} drone(s), {} network", s.name, s.vehicle_count(), if s.network.backend == Backend::Ns3 { "ns-3" } else { "simple" });
+            if let Some(m) = dm_world::build(&l)? {
+                for text in dm_engine::route_problems(&l, &m) {
+                    eprintln!("Warning: {text}");
+                }
+            }
             let p = Paths::find()?;
             let needs = [
                 (s.vehicles.iter().any(|v| v.kind == VehicleKind::ArduCopter), &p.arducopter, "ArduPilot"),
@@ -135,10 +176,41 @@ fn real_main() -> Result<()> {
                 }
             }
         }
+        Cmd::Map { action } => map::run(action)?,
         Cmd::Orbits { action: OrbitCmd::Fetch { system } } => orbits::fetch(&system)?,
         Cmd::Sweep { source, vary, seeds, jobs, out } => sweep(source, vary, &seeds, jobs, out)?,
     }
     Ok(())
+}
+
+const VIEW_PORT: u16 = 8650;
+
+fn show(board: &std::sync::Arc<dm_view::Board>, open: bool) -> Result<()> {
+    let address = dm_view::serve(board.clone(), VIEW_PORT)?;
+    eprintln!("Viewer: {address}");
+    if open && std::env::var_os("DRONEMESH_NO_BROWSER").is_none() {
+        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        let _ = Command::new(opener).arg(&address).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    }
+    Ok(())
+}
+
+/// Keeps the viewer going until the user stops the program.
+fn wait() -> ! {
+    eprintln!("The viewer stays open. Press Ctrl-C to close it.");
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+    }
+}
+
+fn latest(runs: &Path) -> Result<PathBuf> {
+    let mut all: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(runs)
+        .with_context(|| format!("there are no runs in {}", runs.display()))?
+        .flatten()
+        .filter_map(|e| Some((e.path().join("summary.json").metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    all.sort();
+    all.pop().map(|r| r.1).with_context(|| format!("there are no finished runs in {}", runs.display()))
 }
 
 fn print(s: &Summary, out: &Path) {
@@ -171,6 +243,10 @@ fn print(s: &Summary, out: &Path) {
     }
     for d in s.drones.iter().filter(|d| d.crashed) {
         println!("  Drone {} crashed       at {:.1} s", d.id, d.finished_at_s.unwrap_or_default());
+    }
+    let sep = &s.separation;
+    if let Some(d) = sep.closest_m {
+        println!("  Drones apart          closest {d:.1} m, {} near misses, {} collisions, gave way {} times", sep.near_misses, sep.collisions, sep.avoided);
     }
     println!("  Command round trip    mean {}, 95% within {}", n(s.round_trips.mean_ms, " ms"), n(s.round_trips.p95_ms, " ms"));
     println!("  Link switches         {} to satellite, {} to mesh", s.switches_to_satellite, s.switches_to_mesh);
@@ -269,7 +345,7 @@ fn sweep(source: Source, vary: Vec<String>, seeds: &str, jobs: Option<usize>, ou
     let mut csv = std::fs::File::create(out.join("sweep.csv"))?;
     writeln!(
         csv,
-        "run,seed,{}drones,completed,simulated_s,mesh_delivered,mesh_delivered_settled,mesh_median_ms,mesh_p95_ms,mesh_relayed,satellite_sent,satellite_delivered,round_trip_ms,to_satellite,to_mesh,loop_packets,longest_loop_s,position_age_s,times_real_time",
+        "run,seed,{}drones,completed,simulated_s,mesh_delivered,mesh_delivered_settled,mesh_median_ms,mesh_p95_ms,mesh_relayed,satellite_sent,satellite_delivered,round_trip_ms,to_satellite,to_mesh,loop_packets,longest_loop_s,position_age_s,closest_m,near_misses,collisions,avoided,times_real_time",
         names.iter().map(|n| format!("{n},")).collect::<String>()
     )?;
     let exe = std::env::current_exe()?;
@@ -332,6 +408,10 @@ fn sweep(source: Source, vary: Vec<String>, seeds: &str, jobs: Option<usize>, ou
             "/loops/packets",
             "/loops/longest_s",
             "/position_sharing/age_s_mean",
+            "/separation/closest_m",
+            "/separation/near_misses",
+            "/separation/collisions",
+            "/separation/avoided",
             "/wall_time/times_real_time",
         ] {
             line += &format!(",{}", cell(p));

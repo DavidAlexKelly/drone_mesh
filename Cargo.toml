@@ -25,6 +25,7 @@ dm-satellite = { path = "crates/satellite" }
 dm-policy = { path = "crates/policy" }
 dm-record = { path = "crates/record" }
 dm-world = { path = "crates/world" }
+dm-view = { path = "crates/view" }
 dm-engine = { path = "crates/engine" }
 
 [profile.release]

@@ -32,9 +32,9 @@ for r in rows("trajectory"):
     track[r["drone"]].append((float(r["time_s"]), float(r["north_m"]), float(r["east_m"]), float(r["height_m"])))
 
 a = ax[0, 0]
-if (run / "buildings.json").exists():
-    for b in json.loads((run / "buildings.json").read_text()):
-        a.fill([p[1] for p in b], [p[0] for p in b], color="#c9c7c0", lw=0, zorder=0)
+if (run / "map.json").exists():
+    for b in json.loads((run / "map.json").read_text())["buildings"]:
+        a.fill([p[1] for p in b["o"]], [p[0] for p in b["o"]], color="#c9c7c0", lw=0, zorder=0)
 followers = {str(f["drone"]) for f in summary.get("following", [])}
 for d, pts in track.items():
     marks = [(0.0, "mesh")] + changes[d] + [(1e12, "")]

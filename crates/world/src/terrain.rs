@@ -104,18 +104,112 @@ fn ascii(text: &str) -> Result<Terrain> {
     Terrain::new(south + step * (rows - 1) as f64, west, (step, step), (rows, cols), heights, get("nodata_value").map(|v| v as f32))
 }
 
+/// Heights on a flat metric grid, cut to one site. Row 0 is the southern edge.
+pub struct Raster {
+    low: (f64, f64),
+    step: f64,
+    rows: usize,
+    cols: usize,
+    /// NaN where unknown.
+    heights: Vec<f32>,
+    /// Share of the site with a height.
+    pub found: f64,
+    lowest: f64,
+}
+
+impl Raster {
+    pub fn nearest(&self, e: f64, n: f64) -> Option<f64> {
+        let (c, r) = (((e - self.low.0) / self.step).floor(), ((n - self.low.1) / self.step).floor());
+        if c < 0.0 || r < 0.0 || c as usize >= self.cols || r as usize >= self.rows {
+            return None;
+        }
+        Some(self.heights[r as usize * self.cols + c as usize] as f64).filter(|h| h.is_finite())
+    }
+
+    /// The average of the square metres round a point. Unknown areas, mostly water, take the
+    /// lowest height, and points outside take the nearest edge.
+    pub fn smooth(&self, e: f64, n: f64) -> f64 {
+        let hold = |v: f64, low: f64, k: usize| v.clamp(low + 0.5 * self.step, low + (k as f64 - 0.5) * self.step);
+        let (e, n) = (hold(e, self.low.0, self.cols), hold(n, self.low.1, self.rows));
+        let near: Vec<f64> = [(0.0, 0.0), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)].iter().filter_map(|d| self.nearest(e + d.0, n + d.1)).collect();
+        if near.is_empty() { self.lowest } else { near.iter().sum::<f64>() / near.len() as f64 }
+    }
+}
+
+/// Joins GeoTIFFs on a flat metric grid, such as Environment Agency LiDAR, over one site.
+pub fn flat_raster(files: &[std::path::PathBuf], low: (f64, f64), high: (f64, f64)) -> Result<Raster> {
+    let mut out: Option<Raster> = None;
+    for f in files {
+        let t = read_tiff(f).with_context(|| format!("in {}", f.display()))?;
+        ensure!(t.step.0 > 0.2 && t.west > 1000.0, "{} is not on a grid in metres", f.display());
+        let step = t.step.0;
+        let o = out.get_or_insert_with(|| {
+            let (rows, cols) = (((high.1 - low.1) / step).round() as usize, ((high.0 - low.0) / step).round() as usize);
+            Raster { low, step, rows, cols, heights: vec![f32::NAN; rows * cols], found: 0.0, lowest: 0.0 }
+        });
+        ensure!((o.step - step).abs() < 1e-6, "the height files have different spacings");
+        for r in 0..o.rows {
+            let n = low.1 + (r as f64 + 0.5) * step;
+            let from = ((t.north - n) / t.step.1).round();
+            if from < 0.0 || from as usize >= t.rows {
+                continue;
+            }
+            for c in 0..o.cols {
+                let e = low.0 + (c as f64 + 0.5) * step;
+                let col = ((e - t.west) / t.step.0).round();
+                if col < 0.0 || col as usize >= t.cols {
+                    continue;
+                }
+                let h = t.heights[from as usize * t.cols + col as usize];
+                if h.is_finite() && Some(h) != t.missing && (-100.0..2000.0).contains(&h) {
+                    o.heights[r * o.cols + c] = h;
+                }
+            }
+        }
+    }
+    let mut o = out.context("no height files were given")?;
+    let known: Vec<f32> = o.heights.iter().copied().filter(|h| h.is_finite()).collect();
+    o.found = known.len() as f64 / o.heights.len() as f64;
+    o.lowest = known.iter().copied().fold(f32::INFINITY, f32::min) as f64;
+    Ok(o)
+}
+
+struct Tiff {
+    /// Middle of the first square.
+    north: f64,
+    west: f64,
+    step: (f64, f64),
+    rows: usize,
+    cols: usize,
+    heights: Vec<f32>,
+    missing: Option<f32>,
+    /// 1 for a flat projection, 2 for latitude and longitude.
+    model: Option<u32>,
+}
+
 /// GeoTIFF in latitude and longitude, such as Copernicus GLO-30.
 fn geotiff(path: &Path) -> Result<Terrain> {
+    let t = read_tiff(path)?;
+    ensure!(t.model.is_none_or(|v| v == 2), "the map must be in latitude and longitude (EPSG:4326), not a flat projection. For British grid files, use `dronemesh map build`");
+    Terrain::new(t.north, t.west, (t.step.1, t.step.0), (t.rows, t.cols), t.heights, t.missing)
+}
+
+fn read_tiff(path: &Path) -> Result<Tiff> {
     use tiff::decoder::{Decoder, DecodingResult, Limits};
     use tiff::tags::Tag;
     let mut d = Decoder::new(std::io::BufReader::new(std::fs::File::open(path)?))?.with_limits(Limits::unlimited());
     let (cols, rows) = d.dimensions()?;
-    let scale = d.get_tag_f64_vec(Tag::ModelPixelScaleTag).context("the file has no map position")?;
-    let tie = d.get_tag_f64_vec(Tag::ModelTiepointTag).context("the file has no map position")?;
+    // Either a scale and one known point, or a full matrix.
+    let (scale, tie) = match d.get_tag_f64_vec(Tag::ModelTransformationTag) {
+        Ok(m) if m.len() >= 8 => (vec![m[0], -m[5]], vec![0.0, 0.0, 0.0, m[3], m[7], 0.0]),
+        _ => (
+            d.get_tag_f64_vec(Tag::ModelPixelScaleTag).context("the file has no map position")?,
+            d.get_tag_f64_vec(Tag::ModelTiepointTag).context("the file has no map position")?,
+        ),
+    };
     ensure!(scale.len() >= 2 && tie.len() >= 6, "the file's map position is incomplete");
     let keys = d.get_tag_u32_vec(Tag::GeoKeyDirectoryTag).unwrap_or_default();
     let key = |id: u32| keys.chunks_exact(4).skip(1).find(|k| k[0] == id && k[1] == 0).map(|k| k[3]);
-    ensure!(key(1024).is_none_or(|v| v == 2), "the map must be in latitude and longitude (EPSG:4326), not a flat projection");
     let missing = d.get_tag_ascii_string(Tag::GdalNodata).ok().and_then(|s| s.trim_matches(['\0', ' ']).parse().ok());
     // Heights describe the middle of each square, unless the file says they are points.
     let half = if key(1025) == Some(2) { 0.0 } else { 0.5 };
@@ -129,5 +223,5 @@ fn geotiff(path: &Path) -> Result<Terrain> {
     };
     let north = tie[4] - (half - tie[1]) * scale[1];
     let west = tie[3] + (half - tie[0]) * scale[0];
-    Terrain::new(north, west, (scale[1], scale[0]), (rows as usize, cols as usize), heights, missing)
+    Ok(Tiff { north, west, step: (scale[0], scale[1]), rows: rows as usize, cols: cols as usize, heights, missing, model: key(1024) })
 }

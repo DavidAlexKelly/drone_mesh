@@ -1,11 +1,15 @@
 //! The coordinator: owns the clock and moves everything forward together.
+mod avoid;
 mod ground;
 mod links;
 mod mission;
 mod obstruction;
+mod plan;
+pub use plan::route_problems;
 
 use anyhow::{bail, Context, Result};
-use dm_config::{Action, Direct, Follow, Loaded, OnCrash, Paths, VehicleKind};
+use avoid::{Agree, Encounters, Intent, Separation};
+use dm_config::{Avoid, Action, Direct, Follow, Loaded, OnCrash, Paths, VehicleKind};
 use dm_core::geo::Geo;
 use dm_core::math::{v3, Vec3};
 use dm_core::{
@@ -19,6 +23,7 @@ use links::Links;
 use obstruction::Obstructions;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,6 +41,8 @@ pub struct Options {
     /// First ArduPilot instance number. Runs at the same time need separate ranges.
     pub instance_base: u16,
     pub quiet: bool,
+    /// Where to send pictures of the run, if someone is watching.
+    pub board: Option<Arc<dm_view::Board>>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -88,6 +95,7 @@ pub struct Summary {
     pub position_sharing: Option<PositionSharing>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub following: Vec<Following>,
+    pub separation: Separation,
     pub switches_to_satellite: usize,
     pub switches_to_mesh: usize,
     pub wall_time: WallTime,
@@ -99,8 +107,8 @@ struct InFlight {
     kind: Kind,
     /// Where and why it seems to have been lost, and when that was reported.
     lost: Option<(Reason, NodeId, Time)>,
-    /// How many drones heard a broadcast.
-    heard: usize,
+    /// Who heard a broadcast.
+    heard: Vec<NodeId>,
     /// The same for both copies when a packet is sent by both routes.
     message: u64,
     payload: Vec<u8>,
@@ -123,6 +131,15 @@ impl Kind {
             Kind::Direct => "direct",
         }
     }
+}
+
+/// Pictures for someone watching.
+struct Show {
+    board: Arc<dm_view::Board>,
+    file: std::io::BufWriter<std::fs::File>,
+    artist: dm_view::Artist,
+    next: Time,
+    next_sky: Time,
 }
 
 /// Follows each pair's looping packets.
@@ -156,6 +173,7 @@ struct Progress {
 pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary> {
     let whole = Instant::now();
     let s = &l.scenario;
+    let agree = s.avoidance.method == Avoid::Agree;
     let share_every = if s.drone_messages.position_hz > 0.0 { from_secs(1.0 / s.drone_messages.position_hz) } else { 0 };
     let mut rec = Recorder::new(out, s.record.packets, share_every > 0, !s.drone_messages.follow.is_empty())?;
     std::fs::write(out.join("settings.toml"), l.to_toml()?)?;
@@ -166,17 +184,29 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
     if let Some(m) = map.as_ref().filter(|m| !o.quiet && m.building_count() > 0) {
         eprintln!("World: {} building(s)", m.building_count());
     }
-    if let Some(m) = map.as_ref().filter(|m| m.building_count() > 0) {
-        std::fs::write(out.join("buildings.json"), m.outlines_json())?;
+    let drawing = map.as_ref().map(|m| m.drawing_json()).unwrap_or_default();
+    if map.is_some() {
+        std::fs::write(out.join("map.json"), &drawing)?;
     }
+    if let Some(m) = &map {
+        for text in route_problems(l, m) {
+            eprintln!("Warning: {text}");
+            rec.event(0.0, 0, "warning", &text)?;
+        }
+    }
+    let plans = plan::plans(l, map.as_ref());
+    // On a roof, if that is where the ground station would be.
+    let gp = s.ground.position;
+    let ground_level = map.as_ref().map_or(0.0, |m| m.top(gp[0], gp[1]));
     let world: Arc<dyn World> = match map {
         Some(m) => Arc::new(m),
         None => Arc::new(dm_world::Empty),
     };
-    let (mut vehicles, members) = launch(l, paths, out, o, site, &*world)?;
+    let (mut vehicles, members) = launch(l, paths, out, o, site, &*world, &plans)?;
     let last_waypoint: Vec<u16> = members.iter().map(|m| m.mission.as_ref().map_or(0, |x| x.last_waypoint)).collect();
     let mut ground = GroundStation::new(&s.ground, s.drone_messages.position_hz, members)?;
     let mut wind = Wind::new(&s.wind, s.seed);
+    rec.keep_marks(o.board.is_some());
 
     let step_us = 1_000_000 / s.time.physics_hz;
     let step = step_us as Time * 1000;
@@ -184,6 +214,7 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
     let window = step * steps as Time;
 
     prepare(&mut vehicles, &mut ground, &mut wind, &*world, &mut rec, step_us, steps, o)?;
+    vehicles.iter_mut().for_each(|v| v.clock_starts());
     let preparation_s = whole.elapsed().as_secs_f64();
     let flight = Instant::now();
 
@@ -202,7 +233,7 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
     let mut nodes: Vec<NodeState> = (0..=vehicles.len() as NodeId)
         .map(|id| NodeState {
             id,
-            pos: v3(gn, ge, -world.ground(gn, ge) - s.ground.antenna_height_m),
+            pos: v3(gn, ge, -ground_level - s.ground.antenna_height_m),
             vel: Vec3::ZERO,
             antenna: v3(0.0, 0.0, -1.0),
             radio_on: true,
@@ -210,6 +241,20 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
         })
         .collect();
 
+    let mut show = match &o.board {
+        Some(b) => {
+            let g = nodes[0].pos;
+            let about = serde_json::json!({
+                "name": s.name, "seed": s.seed, "drones": vehicles.len(), "ground": [g.x, g.y, -g.z], "satellites": sat.is_some(),
+            })
+            .to_string();
+            let mut file = std::io::BufWriter::new(std::fs::File::create(out.join("view.jsonl"))?);
+            writeln!(file, "{about}")?;
+            b.start(about, drawing);
+            Some(Show { board: b.clone(), file, artist: Default::default(), next: 0, next_sky: 0 })
+        }
+        None => None,
+    };
     let mut events = s.events.clone();
     events.sort_by(|a, b| b.at_s.total_cmp(&a.at_s)); // soonest last, ready to pop
     let mut progress: Vec<Progress> =
@@ -224,6 +269,31 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
     let (mut in_vehicles, mut in_net, mut in_sat, mut in_world) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
     let n = vehicles.len();
     let mut loops = LoopWatch::default();
+    let mut deaf = dm_core::rng::Rng::new(s.seed, 300);
+    let mut encounters = Encounters::new(&s.collisions);
+    let mut avoided = 0;
+    let mut modes: Vec<u32> = vec![0; n];
+    // Drones that follow a leader, or have no autopilot, cannot give way.
+    let is_follower = |id: NodeId| s.drone_messages.follow.iter().any(|f| f.drone == id);
+    let leader_of = |id: NodeId| s.drone_messages.follow.iter().find(|f| f.drone == id).map_or(id, |f| f.leader);
+    let mut brains: Vec<Agree> = if agree {
+        let speeds = s.vehicles.iter().flat_map(|g| std::iter::repeat_n((g.speed_ms, g.finish), g.count));
+        speeds
+            .zip(&plans)
+            .zip(&vehicles)
+            .map(|(((speed, finish), p), v)| {
+                let mut way: Vec<Vec3> = p.route.iter().map(|r| r.0).collect();
+                if finish == dm_config::Finish::Rtl {
+                    // Home is reached at height; landing is left to ArduPilot.
+                    let z = way.last().map_or(p.start.z, |l| l.z).min(p.start.z - 15.0);
+                    way.push(v3(p.start.x, p.start.y, z));
+                }
+                Agree::new(v.id(), &s.avoidance, site, is_follower(v.id()) || !v.wants_mission(), speed, way)
+            })
+            .collect()
+    } else {
+        vec![]
+    };
     // Drone messages: each drone's latest own position, when it next shares it, and when each
     // drone last heard each other drone.
     let mut own: Vec<Option<Vec<u8>>> = vec![None; n];
@@ -272,6 +342,9 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
         // 2. Note what the drones did.
         for (_, from, _, f) in &queue {
             let i = *from as usize - 1;
+            if agree {
+                brains[i].own(f);
+            }
             match mav::parse(f).filter(|m| m.valid) {
                 Some(m) if m.id == mav::MISSION_ITEM_REACHED => {
                     let p = &mut progress[i].summary;
@@ -289,6 +362,13 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
             let p = &mut progress[i];
             let away = st.pos - nodes[0].pos;
             p.summary.farthest_m = p.summary.farthest_m.max(away.x.hypot(away.y));
+            if st.mode != modes[i] {
+                if st.mode == mav::MODE_AVOID {
+                    avoided += 1;
+                    rec.event(secs(now), v.id(), "avoiding", "ArduPilot's own avoidance")?;
+                }
+                modes[i] = st.mode;
+            }
             if st.armed != p.was_armed {
                 p.was_armed = st.armed;
                 rec.event(secs(now), v.id(), if st.armed { "armed" } else { "disarmed" }, "")?;
@@ -307,13 +387,36 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
             if !p.summary.crashed && world.inside_building(v.state().pos) {
                 p.summary.crashed = true;
                 p.summary.finished_at_s.get_or_insert(secs(now));
-                v.crash();
+                v.crash(false);
                 rec.event(secs(now), v.id(), "crashed", "hit a building")?;
                 hit = true;
             }
         }
         if hit && s.world.on_crash == OnCrash::EndRun {
             break "a drone hit a building";
+        }
+        let flying_at: Vec<Option<Vec3>> = vehicles
+            .iter()
+            .zip(&progress)
+            .map(|(v, p)| {
+                let st = v.state();
+                (p.was_armed && !p.summary.crashed && -st.pos.z - world.ground(st.pos.x, st.pos.y) > 1.0).then_some(st.pos)
+            })
+            .collect();
+        let hits = encounters.update(now, &flying_at);
+        for &(a, b) in &hits {
+            for (me, other) in [(a, b), (b, a)] {
+                let p = &mut progress[me];
+                if !p.summary.crashed {
+                    p.summary.crashed = true;
+                    p.summary.finished_at_s.get_or_insert(secs(now));
+                    vehicles[me].crash(true);
+                }
+                rec.event(secs(now), me as NodeId + 1, "crashed", &format!("hit drone {}", other + 1))?;
+            }
+        }
+        if !hits.is_empty() && s.world.on_crash == OnCrash::EndRun {
+            break "two drones collided";
         }
         if now >= next_sample {
             next_sample += sample;
@@ -380,11 +483,14 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
         for i in 0..n {
             if share_every > 0 && now >= next_share[i] {
                 next_share[i] += share_every;
-                if let Some(f) = own[i].take() {
+                if let Some(mut f) = own[i].take() {
+                    if agree {
+                        brains[i].intent().add_to(&mut f);
+                    }
                     let meta = PacketMeta { id: next_id, src: i as NodeId + 1, dst: EVERYONE, bytes: f.len() as u16, sent: now };
                     next_id += 1;
                     mesh_send.push(meta);
-                    flying.insert(meta.id, InFlight { meta, link: "mesh", kind: Kind::Position, lost: None, heard: 0, message: 0, payload: f });
+                    flying.insert(meta.id, InFlight { meta, link: "mesh", kind: Kind::Position, lost: None, heard: vec![], message: 0, payload: f });
                 }
             }
         }
@@ -400,7 +506,7 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
                     let meta = PacketMeta { id: next_id, src, dst, bytes: payload.len() as u16, sent };
                     next_id += 1;
                     list.push(meta);
-                    flying.insert(meta.id, InFlight { meta, link, kind, lost: None, heard: 0, message, payload: payload.clone() });
+                    flying.insert(meta.id, InFlight { meta, link, kind, lost: None, heard: vec![], message, payload: payload.clone() });
                 }
             }
         }
@@ -408,7 +514,7 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
             let meta = PacketMeta { id: next_id, src, dst, bytes: PROBE_BYTES as u16, sent: now };
             next_id += 1;
             mesh_send.push(meta);
-            flying.insert(meta.id, InFlight { meta, link: "mesh", kind: Kind::Probe, lost: None, heard: 0, message: 0, payload: vec![(share * 255.0) as u8] });
+            flying.insert(meta.id, InFlight { meta, link: "mesh", kind: Kind::Probe, lost: None, heard: vec![], message: 0, payload: vec![(share * 255.0) as u8] });
         });
 
         // 4. See what is in the way, then run both networks to the same time.
@@ -441,6 +547,9 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
         for l in lost {
             if let Some(p) = flying.get_mut(&l.id) {
                 p.lost = Some((l.reason, l.node, now));
+                if let Some(v) = show.as_mut().filter(|_| p.link == "mesh" && p.meta.dst != EVERYONE) {
+                    v.artist.lost(l.node, p.meta.dst);
+                }
                 if l.reason == Reason::Looped {
                     loops.seen(&p.meta, now);
                 }
@@ -453,12 +562,19 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
                 links.heard(to, p.meta.src, at, share);
             }
             if p.meta.dst == EVERYONE {
-                p.heard += 1;
-                if to != GROUND {
+                p.heard.push(to);
+                if to != GROUND && !(s.drone_messages.position_loss > 0.0 && deaf.uniform() < s.drone_messages.position_loss) {
                     heard_at[to as usize - 1][p.meta.src as usize - 1] = Some(at);
-                    // ArduPilot itself only uses the position of the drone it follows.
-                    if s.drone_messages.follow.iter().any(|f| f.drone == to && f.leader == p.meta.src) {
-                        vehicles[to as usize - 1].deliver(&p.payload)?;
+                    let (frame, intent) = Intent::split(&p.payload);
+                    // ArduPilot uses the position of the drone it follows, and with its own
+                    // avoidance those of all others. Members of one formation are not a threat.
+                    let leads = s.drone_messages.follow.iter().any(|f| f.drone == to && f.leader == p.meta.src);
+                    let together = leader_of(to) == leader_of(p.meta.src);
+                    if leads || (s.avoidance.method == Avoid::Ardupilot && !together) {
+                        vehicles[to as usize - 1].deliver(frame)?;
+                    }
+                    if agree && !together {
+                        brains[to as usize - 1].hear(at, p.meta.src, frame, intent);
                     }
                 }
                 continue;
@@ -466,6 +582,9 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
             let p = flying.remove(&id).unwrap();
             if repeats(p.meta.src, &relays) {
                 loops.seen(&p.meta, at);
+            }
+            if let Some(v) = &mut show {
+                v.artist.delivered(p.link, p.meta.src, &relays, p.meta.dst, secs(at - p.meta.sent) * 1000.0);
             }
             rec.packet(row(&p), Outcome::Delivered { at, relays: &relays })?;
             if p.kind != Kind::Mavlink || (links.route(p.meta.src, p.meta.dst) == Route::Both && !doubles.insert(p.message)) {
@@ -479,6 +598,16 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
                 }
             } else {
                 vehicles[p.meta.dst as usize - 1].deliver(&p.payload)?;
+            }
+        }
+        for (b, v) in brains.iter_mut().zip(vehicles.iter_mut()) {
+            let before = b.avoided;
+            b.tick(now, &mut frames);
+            for f in frames.drain(..) {
+                v.deliver(&f)?;
+            }
+            if b.avoided > before {
+                rec.event(secs(now), v.id(), "avoiding", &format!("changing height to {:.0} m", b.intent().height.unwrap_or(0.0)))?;
             }
         }
         for n in notes.drain(..) {
@@ -507,6 +636,25 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
             rec.flush()?;
         }
 
+        if let Some(v) = &mut show {
+            for (t, n, kind, text) in rec.take_marks().into_iter().filter(|m| dm_view::worth_marking(&m.2, &m.3)) {
+                v.artist.note(t, n, &kind, &text);
+            }
+            if now >= v.next {
+                v.next += from_secs(1.0 / dm_view::HZ);
+                let drones: Vec<_> = vehicles.iter().zip(&progress).map(|(v, p)| (v.state(), p.summary.crashed)).collect();
+                let sky: Option<Vec<_>> = sat.as_ref().filter(|_| now >= v.next_sky).map(|s| {
+                    v.next_sky = now + 2 * SECOND;
+                    let at = s.sky().positions(now);
+                    let dot = |d: (String, f64, f64, bool, bool)| dm_view::Dot { name: d.0, azimuth: d.1, elevation: d.2, hidden: d.3, in_use: d.4 };
+                    nodes.iter().skip(1).map(|n| (n.id, s.above(&at, n).into_iter().map(dot).collect())).collect()
+                });
+                let line = v.artist.draw(now, &drones, sky.as_deref());
+                writeln!(v.file, "{line}")?;
+                v.board.add(&line);
+            }
+        }
+
         // 6. Pace, report and decide whether to stop.
         if s.time.speed > 0.0 {
             let due = Duration::from_secs_f64(secs(now) / s.time.speed);
@@ -527,6 +675,9 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
         }
     };
 
+    if let Some(v) = &mut show {
+        v.file.flush()?;
+    }
     let mut left: Vec<InFlight> = flying.into_values().collect();
     left.sort_by_key(|p| p.meta.id);
     for p in &left {
@@ -538,6 +689,9 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
         p.summary.battery_used_ah = (v.state().battery_used_ah * 1000.0).round() / 1000.0;
         p.summary.farthest_m = (p.summary.farthest_m * 10.0).round() / 10.0;
     }
+    avoided += brains.iter().map(|b| b.avoided).sum::<usize>();
+    let separation = encounters.finish(avoided);
+    rec.encounters(encounters.done.iter().map(|e| (e.start_s, e.a, e.b, e.closest_m, e.closest_at_s, e.collided)))?;
     rec.event(secs(now), 0, "end", ended_because)?;
     rec.flush()?;
     let flight_s = flight.elapsed().as_secs_f64();
@@ -556,6 +710,7 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
         loops: loops.sum,
         position_sharing: rec.sharing_summary(),
         following: rec.following_summary(),
+        separation,
         switches_to_satellite: to_satellite,
         switches_to_mesh: to_mesh,
         wall_time: WallTime {
@@ -592,9 +747,9 @@ fn row(p: &InFlight) -> PacketRow<'static> {
 }
 
 /// How a packet that never arrived is recorded.
-fn ending(p: &InFlight) -> Outcome<'static> {
+fn ending(p: &InFlight) -> Outcome<'_> {
     if p.meta.dst == EVERYONE {
-        Outcome::Heard(p.heard)
+        Outcome::Heard(&p.heard)
     } else {
         Outcome::Lost(p.lost.map(|l| (l.0, l.1)))
     }
@@ -624,7 +779,7 @@ fn pack(queue: &mut Vec<(Time, NodeId, NodeId, Vec<u8>)>) -> Vec<(Time, NodeId, 
 
 type Fleet = (Vec<Box<dyn Vehicle>>, Vec<Member>);
 
-fn launch(l: &Loaded, paths: &Paths, out: &Path, o: &Options, site: Geo, world: &dyn World) -> Result<Fleet> {
+fn launch(l: &Loaded, paths: &Paths, out: &Path, o: &Options, site: Geo, world: &dyn World, plans: &[plan::Plan]) -> Result<Fleet> {
     let s = &l.scenario;
     let (mut vehicles, mut members): Fleet = (vec![], vec![]);
     for g in &s.vehicles {
@@ -635,14 +790,22 @@ fn launch(l: &Loaded, paths: &Paths, out: &Path, o: &Options, site: Geo, world: 
             }
             None => None,
         };
-        for i in 0..g.count {
+        for k in 0..g.count {
             let id = vehicles.len() as NodeId + 1;
-            let [n, e] = g.formation.position(i);
-            let start = v3(n, e, -world.ground(n, e));
+            let (start, route) = (plans[vehicles.len()].start, &plans[vehicles.len()].route);
             let follow: Option<Follow> = s.drone_messages.follow.iter().find(|f| f.drone == id).cloned();
             match g.kind {
                 VehicleKind::Path => {
-                    let route = mission::waypoints(g, start);
+                    let track = match &g.track {
+                        Some(f) => {
+                            let p = l.file(f);
+                            let text = std::fs::read_to_string(&p).with_context(|| format!("cannot read {}", p.display()))?;
+                            dm_vehicle::read_track(&text, g.track_drone + k as NodeId).with_context(|| format!("in {}", p.display()))?
+                        }
+                        None => vec![],
+                    };
+                    let start = track.first().map_or(start, |p| p.pos);
+                    let route = route.clone();
                     let end = route.last().map_or(start, |r| r.0);
                     vehicles.push(Box::new(PathVehicle::new(PathStart {
                         id,
@@ -654,6 +817,7 @@ fn launch(l: &Loaded, paths: &Paths, out: &Path, o: &Options, site: Geo, world: 
                         finish: g.finish,
                         telemetry_hz: s.ground.telemetry_hz,
                         position_hz: s.drone_messages.position_hz,
+                        track,
                     })));
                     members.push(Member { id, mission: None, leader: None });
                 }
@@ -661,7 +825,7 @@ fn launch(l: &Loaded, paths: &Paths, out: &Path, o: &Options, site: Geo, world: 
                     let m = match (&follow, &file) {
                         (Some(_), _) => mission::for_follower(g, site, start),
                         (None, Some(m)) => m.clone(),
-                        (None, None) => mission::from_route(g, site, start),
+                        (None, None) => mission::from_route(g, site, start, route),
                     };
                     let height = g.route.first().map_or(10.0, |w| w[2]);
                     let leader = follow.as_ref().map(|f| (f.leader, height));
@@ -674,6 +838,7 @@ fn launch(l: &Loaded, paths: &Paths, out: &Path, o: &Options, site: Geo, world: 
                         airframe: g.airframe.clone(),
                         params: &g.params,
                         failsafe: g.gcs_failsafe,
+                        extra: avoid::ardupilot_params(&s.avoidance, follow.is_some()),
                         follow,
                         physics_hz: s.time.physics_hz,
                         seed: s.seed,

@@ -23,8 +23,7 @@ fn item(command: u16, frame: u8, params: [f32; 4], at: Geo, alt: f64) -> Mission
     MissionItem { command, frame, params, lat_deg: at.lat_deg, lon_deg: at.lon_deg, alt_m: alt as f32 }
 }
 
-pub fn from_route(g: &VehicleGroup, site: Geo, start: Vec3) -> Mission {
-    let way = waypoints(g, start);
+pub fn from_route(g: &VehicleGroup, site: Geo, start: Vec3, way: &[(Vec3, f64)]) -> Mission {
     let home = site.offset(start);
     let nowhere = Geo { lat_deg: 0.0, lon_deg: 0.0, alt_m: 0.0 };
     let mut items = vec![
@@ -32,7 +31,7 @@ pub fn from_route(g: &VehicleGroup, site: Geo, start: Vec3) -> Mission {
         item(mav::CMD_TAKEOFF, 3, [0.0; 4], home, start.z - way[0].0.z),
         item(mav::CMD_CHANGE_SPEED, 3, [1.0, g.speed_ms as f32, -1.0, 0.0], nowhere, 0.0),
     ];
-    for (p, wait) in &way {
+    for (p, wait) in way {
         items.push(item(mav::CMD_WAYPOINT, 3, [*wait as f32, 0.0, 0.0, 0.0], site.offset(*p), start.z - p.z));
     }
     let last_waypoint = items.len() as u16 - 1;

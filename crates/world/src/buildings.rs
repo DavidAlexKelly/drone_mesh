@@ -12,8 +12,10 @@ pub struct Building {
     pub outline: Vec<Point>,
     /// Roof height above the site origin.
     pub roof: f64,
-    low: Point,
-    high: Point,
+    /// Pieces of one building share a number, so that it is only counted once.
+    pub group: Option<u32>,
+    pub(crate) low: Point,
+    pub(crate) high: Point,
 }
 
 fn cross(a: Point, b: Point) -> f64 {
@@ -24,7 +26,7 @@ impl Building {
     pub fn new(outline: Vec<Point>, roof: f64) -> Building {
         let fold = |f: fn(f64, f64) -> f64, s: f64| outline.iter().fold((s, s), |m, p| (f(m.0, p.0), f(m.1, p.1)));
         let (low, high) = (fold(f64::min, f64::INFINITY), fold(f64::max, f64::NEG_INFINITY));
-        Building { outline, roof, low, high }
+        Building { outline, roof, group: None, low, high }
     }
 
     pub fn contains(&self, n: f64, e: f64) -> bool {
@@ -44,7 +46,7 @@ impl Building {
 
     /// Where the line from `a` to `b` first enters and last leaves the outline, as shares of
     /// its length.
-    fn crossing(&self, a: Vec3, b: Vec3) -> Option<(f64, f64)> {
+    pub fn crossing(&self, a: Vec3, b: Vec3) -> Option<(f64, f64)> {
         if a.x.min(b.x) > self.high.0 || a.x.max(b.x) < self.low.0 || a.y.min(b.y) > self.high.1 || a.y.max(b.y) < self.low.1 {
             return None;
         }
@@ -153,7 +155,9 @@ pub fn from_geojson(text: &str, site: Geo, ground: impl Fn(f64, f64) -> f64, def
             let k = outline.len() as f64;
             let mid = outline.iter().fold((0.0, 0.0), |m, p| (m.0 + p.0 / k, m.1 + p.1 / k));
             let roof = ground(mid.0, mid.1) + height;
-            out.push(Building::new(outline, roof));
+            let mut b = Building::new(outline, roof);
+            b.group = f["properties"]["group"].as_u64().map(|g| g as u32);
+            out.push(b);
         }
     }
     Ok(out)

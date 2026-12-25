@@ -31,6 +31,8 @@ pub struct Launch<'a> {
     pub params: &'a BTreeMap<String, f64>,
     pub failsafe: GcsFailsafe,
     pub follow: Option<Follow>,
+    /// Settings from the simulator itself. The scenario's own `params` win.
+    pub extra: Vec<(&'static str, f64)>,
     pub physics_hz: u32,
     pub seed: u64,
     /// Private folder for this drone's files.
@@ -78,7 +80,7 @@ impl ArduCopter {
         let home = format!("{:.8},{:.8},{:.3},0", l.start.lat_deg, l.start.lon_deg, l.start.alt_m);
         // ArduPilot would wait for ever if this program were killed. The small helper started
         // here notices when our end of its input closes, and stops ArduPilot too.
-        const WATCH: &str = "exec 3<&0; (cat <&3 >/dev/null; kill -9 $$ 2>/dev/null) & exec \"$@\" </dev/null 3<&-";
+        const WATCH: &str = "exec 3<&0; (trap '' HUP INT TERM; cat <&3 >/dev/null; kill -9 $$ 2>/dev/null) & exec \"$@\" </dev/null 3<&-";
         let child = Command::new("/bin/sh")
             .args(["-c", WATCH, "sh"])
             .arg(&l.paths.arducopter)
@@ -250,8 +252,9 @@ impl Vehicle for ArduCopter {
         }
     }
 
-    fn crash(&mut self) {
+    fn crash(&mut self, falls: bool) {
         self.quad.crashed = true;
+        self.quad.falling = falls;
     }
 }
 
@@ -313,6 +316,7 @@ fn parameters(l: &Launch) -> String {
         ];
         p.extend(set.map(|(k, v)| (k.to_string(), v)));
     }
+    p.extend(l.extra.iter().map(|(k, v)| (k.to_string(), *v)));
     p.extend(l.params.iter().map(|(k, v)| (k.clone(), *v)));
     p.iter().map(|(k, v)| format!("{k} {v}\n")).collect()
 }

@@ -229,8 +229,10 @@ pub trait Vehicle: Send {
     /// MAVLink frames produced since the last call.
     fn take_outgoing(&mut self, out: &mut Vec<Vec<u8>>);
     fn state(&self) -> VehicleState;
-    /// It has hit something and stays where it is, motors off.
-    fn crash(&mut self);
+    /// It has hit something and its motors stop. It either drops to the ground or stays where it is.
+    fn crash(&mut self, falls: bool);
+    /// Simulated time starts now; preparation is over.
+    fn clock_starts(&mut self) {}
     /// False when the vehicle already knows its route and needs no mission upload.
     fn wants_mission(&self) -> bool {
         true

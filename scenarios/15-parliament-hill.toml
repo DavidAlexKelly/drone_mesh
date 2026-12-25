@@ -1,0 +1,43 @@
+# Three drones round Parliament Hill, where the ground and trees block low links.
+# First get the map:  dronemesh map fetch parliament-hill
+schema = 1
+name = "parliament-hill"
+seed = 1
+duration_s = 400
+
+[site]
+latitude = 51.5597000
+longitude = -0.1595000
+altitude_m = 90.0
+
+[ground]
+position = [-350, 0]
+
+[[vehicles]]
+kind = "arducopter"
+count = 3
+formation = { type = "line", spacing_m = 30, direction_deg = 90, start = [-320, -30] }
+route_from = "start"
+route = [[300, 0, 20], [650, 0, 20], [650, 150, 20], [300, 150, 20]]
+speed_ms = 10
+
+[world]
+terrain = "../maps/parliament-hill/terrain.asc"
+buildings = "../maps/parliament-hill/buildings.geojson"
+trees = "../maps/parliament-hill/trees.asc"
+street_reflections = true
+keep_clear_m = 15
+
+[network]
+backend = "ns3"
+routing = "etx"
+preset = "open_field"
+max_hops = 12
+
+[satellite]
+enabled = true
+system = "starlink"
+gateway = [51.0, -2.0]
+
+[link_policy]
+kind = "mesh_first"

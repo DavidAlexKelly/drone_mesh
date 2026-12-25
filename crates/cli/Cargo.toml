@@ -11,3 +11,5 @@ chrono.workspace = true
 serde_json.workspace = true
 dm-config.workspace = true
 dm-engine.workspace = true
+dm-world.workspace = true
+dm-view.workspace = true

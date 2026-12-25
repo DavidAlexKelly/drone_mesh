@@ -21,6 +21,57 @@ pub struct PathStart {
     pub telemetry_hz: u16,
     /// How often it reports its position, when that is more often than other telemetry.
     pub position_hz: f64,
+    /// Logged positions to copy instead of flying the route.
+    pub track: Vec<TrackPoint>,
+}
+
+/// One line of a flight log: seconds from the start, place relative to the site, and attitude.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrackPoint {
+    pub t: f64,
+    pub pos: Vec3,
+    pub attitude: [f64; 3],
+}
+
+/// Reads one drone's positions from a file laid out like a run's trajectory.csv.
+pub fn read_track(text: &str, drone: NodeId) -> Result<Vec<TrackPoint>> {
+    let mut lines = text.lines();
+    let names: Vec<&str> = lines.next().unwrap_or("").split(',').map(str::trim).collect();
+    let at = |n: &str| names.iter().position(|x| *x == n);
+    let need = |n: &str| at(n).ok_or_else(|| anyhow::anyhow!("the track has no column `{n}`"));
+    let (t, n, e, h, id) = (need("time_s")?, need("north_m")?, need("east_m")?, need("height_m")?, at("drone"));
+    let lean = [at("roll_deg"), at("pitch_deg"), at("yaw_deg")];
+    let mut out: Vec<TrackPoint> = vec![];
+    for (k, line) in lines.enumerate().filter(|l| !l.1.trim().is_empty()) {
+        let cells: Vec<&str> = line.split(',').map(str::trim).collect();
+        let get = |i: usize| {
+            let v = cells.get(i).and_then(|c| c.parse::<f64>().ok()).filter(|v| v.is_finite());
+            v.ok_or_else(|| anyhow::anyhow!("line {} of the track has no number for `{}`", k + 2, names[i]))
+        };
+        if id.map(get).transpose()?.is_some_and(|d| d != drone as f64) {
+            continue;
+        }
+        let mut attitude = [0.0; 3];
+        for (a, i) in attitude.iter_mut().zip(lean) {
+            *a = i.map(get).transpose()?.unwrap_or(0.0).to_radians();
+        }
+        let p = TrackPoint { t: get(t)?, pos: v3(get(n)?, get(e)?, -get(h)?), attitude };
+        anyhow::ensure!(out.last().is_none_or(|l| l.t < p.t), "line {} of the track is not later than the one before", k + 2);
+        out.push(p);
+    }
+    anyhow::ensure!(out.len() >= 2, "the track has fewer than two positions for drone {drone}");
+    Ok(out)
+}
+
+/// Where a track is at a time, in a straight line between log entries.
+fn along(track: &[TrackPoint], t: f64) -> (Vec3, Vec3, [f64; 3]) {
+    let i = track.partition_point(|p| p.t <= t).clamp(1, track.len() - 1);
+    let (a, b) = (track[i - 1], track[i]);
+    let k = ((t - a.t) / (b.t - a.t)).clamp(0.0, 1.0);
+    let moving = if t >= a.t && t < b.t { 1.0 } else { 0.0 };
+    let turn = |x: f64, y: f64| x + (y - x + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU).mul_add(k, -std::f64::consts::PI * k);
+    let lean = std::array::from_fn(|j| turn(a.attitude[j], b.attitude[j]));
+    (a.pos + (b.pos - a.pos) * k, (b.pos - a.pos) * (moving / (b.t - a.t)), lean)
 }
 
 pub struct PathVehicle {
@@ -29,9 +80,13 @@ pub struct PathVehicle {
     vel: Vec3,
     legs: Vec<(Vec3, f64)>,
     leg: usize,
+    /// When simulated time began, on this vehicle's clock.
+    began_us: Option<u64>,
+    attitude: [f64; 3],
     wait: f64,
     armed: bool,
     crashed: bool,
+    falling: bool,
     mode: u32,
     time_us: u64,
     ticks: u64,
@@ -57,9 +112,12 @@ impl PathVehicle {
             vel: Vec3::ZERO,
             legs,
             leg: 0,
+            began_us: None,
+            attitude: [0.0; 3],
             wait: 0.0,
             armed: false,
             crashed: false,
+            falling: false,
             mode: 0,
             time_us: 0,
             ticks: 0,
@@ -76,12 +134,26 @@ impl Vehicle for PathVehicle {
     fn id(&self) -> NodeId {
         self.s.id
     }
-    fn begin_step(&mut self, dt_us: u32, _wind: Vec3, _ground: f64) -> Result<()> {
+    fn begin_step(&mut self, dt_us: u32, _wind: Vec3, ground: f64) -> Result<()> {
         let dt = dt_us as f64 * 1e-6;
         self.time_us += dt_us as u64;
+        let before = self.vel;
         self.vel = Vec3::ZERO;
         if self.crashed {
             self.armed = false;
+            self.falling &= self.pos.z < -ground;
+            if self.falling {
+                self.vel = crate::physics::fall(before, dt);
+                self.pos += self.vel * dt;
+                self.pos.z = self.pos.z.min(-ground);
+            }
+        } else if let Some(last) = self.s.track.last().map(|p| p.t) {
+            // A track keeps to its own times, whatever the ground station does.
+            let t = self.began_us.map_or(0.0, |b| (self.time_us - b) as f64 * 1e-6);
+            (self.pos, self.vel, self.attitude) = along(&self.s.track, t);
+            if t >= last {
+                self.armed = false;
+            }
         } else if self.armed && self.wait > 0.0 {
             self.wait -= dt;
         } else if self.armed && self.leg < self.legs.len() {
@@ -113,7 +185,7 @@ impl Vehicle for PathVehicle {
         if t / every > self.ticks {
             self.ticks = t / every;
             let ms = (self.time_us / 1000) as u32;
-            self.out.push(self.writer.attitude(ms, 0.0, 0.0, 0.0));
+            self.out.push(self.writer.attitude(ms, self.attitude[0], self.attitude[1], self.attitude[2]));
             if self.ticks % self.s.telemetry_hz as u64 == 0 {
                 let base = 81 | if self.armed { 128 } else { 0 };
                 self.out.push(self.writer.heartbeat(2, 3, base, self.mode));
@@ -154,17 +226,46 @@ impl Vehicle for PathVehicle {
         VehicleState {
             pos: self.pos,
             vel: self.vel,
-            attitude: Quat::default(),
+            attitude: Quat::from_euler(self.attitude[0], self.attitude[1], self.attitude[2]),
             battery_v: 12.6,
             battery_used_ah: 0.0,
             armed: self.armed,
             mode: self.mode,
         }
     }
-    fn crash(&mut self) {
+    fn crash(&mut self, falls: bool) {
         self.crashed = true;
+        self.falling = falls;
+    }
+    fn clock_starts(&mut self) {
+        self.began_us = Some(self.time_us);
     }
     fn wants_mission(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracks_are_followed_in_straight_lines() {
+        let text = "time_s,drone,north_m,east_m,height_m,yaw_deg\n0,1,0,0,5,350\n0,2,9,9,9,0\n2,1,10,0,7,10\n";
+        let t = read_track(text, 1).unwrap();
+        assert_eq!(t.len(), 2);
+        let (p, v, a) = along(&t, 1.0);
+        assert!((p - v3(5.0, 0.0, -6.0)).norm() < 1e-9 && (v - v3(5.0, 0.0, -1.0)).norm() < 1e-9);
+        // The short way round, through north.
+        assert!(a[2].sin().abs() < 1e-9 && a[2].cos() > 0.0);
+        assert_eq!(along(&t, 9.0).0, v3(10.0, 0.0, -7.0));
+        assert_eq!(along(&t, 9.0).1, Vec3::ZERO);
+    }
+
+    #[test]
+    fn bad_tracks_are_refused() {
+        assert!(read_track("time_s,north_m,east_m\n0,0,0\n", 1).is_err());
+        assert!(read_track("time_s,north_m,east_m,height_m\n1,0,0,0\n1,0,0,0\n", 1).is_err());
+        assert!(read_track("time_s,north_m,east_m,height_m\n1,0,0,x\n", 1).is_err());
     }
 }

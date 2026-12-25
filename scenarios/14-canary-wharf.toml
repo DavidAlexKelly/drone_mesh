@@ -1,0 +1,51 @@
+# Ten drones between the towers of Canary Wharf, by mesh and Starlink-like satellite.
+# First get the map:  dronemesh map fetch canary-wharf
+schema = 1
+name = "canary-wharf"
+seed = 1
+duration_s = 400
+
+[site]
+latitude = 51.5049600
+longitude = -0.0195500
+altitude_m = 5.0
+
+[ground]
+position = [-300, -200]
+
+# Two pairs of real autopilots, and six simpler drones that hover as relays.
+[[vehicles]]
+kind = "arducopter"
+count = 4
+formation = { type = "grid", spacing_m = 60, columns = 2, start = [-250, -100] }
+route_from = "start"
+route = [[200, 0, 40], [200, 200, 40], [0, 200, 40]]
+speed_ms = 10
+
+[[vehicles]]
+kind = "path"
+count = 6
+formation = { type = "grid", spacing_m = 200, columns = 3, start = [-200, -200] }
+route_from = "start"
+route = [[0, 0, 60, 200]]
+
+[world]
+terrain = "../maps/canary-wharf/terrain.asc"
+buildings = "../maps/canary-wharf/buildings.geojson"
+trees = "../maps/canary-wharf/trees.asc"
+street_reflections = true
+keep_clear_m = 15
+
+[network]
+backend = "ns3"
+routing = "etx"
+preset = "open_field"
+max_hops = 12
+
+[satellite]
+enabled = true
+system = "starlink"
+gateway = [51.0, -2.0]
+
+[link_policy]
+kind = "mesh_first"

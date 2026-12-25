@@ -139,6 +139,26 @@ impl OrbitLinks {
         &self.sky
     }
 
+    /// Every satellite above the horizon limit from one place, for drawing: name, direction as
+    /// azimuth and elevation in degrees, whether something hides it, and whether it is in use.
+    pub fn above(&self, at: &[Option<Vec3>], node: &NodeState) -> Vec<(String, f64, f64, bool, bool)> {
+        let here = self.site.offset(node.pos);
+        let used = self.serving.get(&node.id).map(|s| s.index);
+        at.iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                let p = (*p)?;
+                let up = look(here, p).1;
+                if up < self.c.min_elevation_deg {
+                    return None;
+                }
+                let d = direction(here, p);
+                let hidden = self.world.sky_blocked(node.pos, d);
+                Some((self.sky.name(i).to_string(), d.y.atan2(d.x).to_degrees().rem_euclid(360.0), up, hidden, Some(i) == used))
+            })
+            .collect()
+    }
+
     /// Satellite changes since the last call: time, drone and new satellite.
     pub fn take_changes(&mut self) -> Vec<(Time, NodeId, String)> {
         std::mem::take(&mut self.changes)

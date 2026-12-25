@@ -15,3 +15,5 @@ dm-satellite.workspace = true
 dm-policy.workspace = true
 dm-record.workspace = true
 dm-world.workspace = true
+dm-view.workspace = true
+serde_json.workspace = true

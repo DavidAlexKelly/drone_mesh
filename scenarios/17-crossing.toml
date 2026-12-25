@@ -1,0 +1,29 @@
+# Two drones cross at right angles and reach the middle together.
+schema = 1
+name = "crossing"
+seed = 1
+duration_s = 200
+
+[ground]
+position = [-60, -60]
+
+[[vehicles]]
+kind = "arducopter"
+route_from = "site"
+route = [[0, 0, 30, 3], [200, 0, 30]]
+speed_ms = 8
+finish = "land"
+
+[[vehicles]]
+kind = "arducopter"
+formation = { type = "list", positions = [[100, -100]] }
+route_from = "site"
+route = [[100, -100, 30, 3], [100, 100, 30]]
+speed_ms = 8
+finish = "land"
+
+[drone_messages]
+position_hz = 5
+
+[avoidance]
+method = "agree"

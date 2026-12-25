@@ -1,0 +1,30 @@
+# Two drones fly straight at each other at the same height. With avoidance off, they collide.
+# Compare:  --set avoidance.method=ardupilot  or  off, and  --set drone_messages.position_loss=0.6
+schema = 1
+name = "head-on"
+seed = 1
+duration_s = 200
+
+[ground]
+position = [100, -60]
+
+[[vehicles]]
+kind = "arducopter"
+route_from = "site"
+route = [[0, 0, 30, 3], [200, 0, 30, 3], [240, 40, 30]]
+speed_ms = 8
+finish = "land"
+
+[[vehicles]]
+kind = "arducopter"
+formation = { type = "list", positions = [[200, 0]] }
+route_from = "site"
+route = [[200, 0, 30, 3], [0, 0, 30, 3], [-40, -40, 30]]
+speed_ms = 8
+finish = "land"
+
+[drone_messages]
+position_hz = 5
+
+[avoidance]
+method = "agree"

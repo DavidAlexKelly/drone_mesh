@@ -22,7 +22,12 @@ pub struct Recorder {
     broadcasts: (u64, u64),
     ages: Vec<f64>,
     errors: BTreeMap<NodeId, Vec<f64>>,
+    /// Recent events, kept only when someone is watching.
+    marks: Option<Vec<Mark>>,
 }
+
+/// Time, node, kind and detail.
+pub type Mark = (f64, NodeId, String, String);
 
 #[derive(Default)]
 struct LinkCount {
@@ -55,7 +60,7 @@ pub enum Outcome<'a> {
     /// Why, and at which node, where known.
     Lost(Option<(Reason, NodeId)>),
     /// A broadcast, and how many heard it.
-    Heard(usize),
+    Heard(&'a [NodeId]),
     /// Still travelling when the run ended.
     Unfinished,
 }
@@ -148,6 +153,7 @@ impl Recorder {
             broadcasts: (0, 0),
             ages: vec![],
             errors: BTreeMap::new(),
+            marks: None,
             dir: dir.to_path_buf(),
             links: BTreeMap::new(),
             round_trips: vec![],
@@ -176,7 +182,17 @@ impl Recorder {
 
     pub fn event(&mut self, t: f64, node: NodeId, event: &str, detail: &str) -> Result<()> {
         writeln!(self.events, "{t:.3},{node},{event},{}", quote(detail))?;
+        if let Some(m) = &mut self.marks {
+            m.push((t.max(0.0), node, event.into(), detail.into()));
+        }
         Ok(())
+    }
+
+    pub fn keep_marks(&mut self, yes: bool) {
+        self.marks = yes.then(Vec::new);
+    }
+    pub fn take_marks(&mut self) -> Vec<Mark> {
+        self.marks.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     pub fn round_trip(&mut self, t: Time, id: NodeId, ms: f64) -> Result<()> {
@@ -187,9 +203,10 @@ impl Recorder {
 
     pub fn packet(&mut self, p: PacketRow, outcome: Outcome) -> Result<()> {
         if let Outcome::Heard(n) = outcome {
-            self.broadcasts = (self.broadcasts.0 + 1, self.broadcasts.1 + n as u64);
+            self.broadcasts = (self.broadcasts.0 + 1, self.broadcasts.1 + n.len() as u64);
             if let Some(f) = &mut self.packets {
-                writeln!(f, "{},{:.6},{},all,{},{},{},broadcast,,,,,{n}", p.id, secs(p.sent), p.src, p.bytes, p.kind, p.link)?;
+                let list = n.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
+                writeln!(f, "{},{:.6},{},all,{},{},{},broadcast,,,,,{list}", p.id, secs(p.sent), p.src, p.bytes, p.kind, p.link)?;
             }
             return Ok(());
         }
@@ -307,6 +324,16 @@ impl Recorder {
                 Following { drone: *id, error_m_mean: mean(&v), error_m_p95: percentile(&v, 0.95), error_m_max: percentile(&v, 1.0) }
             })
             .collect()
+    }
+
+    /// Times when two flying drones came close: start, the two drones, closest distance, when, and
+    /// whether they hit.
+    pub fn encounters(&self, list: impl Iterator<Item = (f64, NodeId, NodeId, f64, f64, bool)>) -> Result<()> {
+        let mut f = create(&self.dir, "encounters.csv", "start_s,drone_a,drone_b,closest_m,closest_at_s,collided")?;
+        for (t, a, b, d, at, hit) in list {
+            writeln!(f, "{t:.3},{a},{b},{d:.2},{at:.3},{hit}")?;
+        }
+        Ok(())
     }
 
     pub fn write_json<T: Serialize>(&self, name: &str, v: &T) -> Result<()> {

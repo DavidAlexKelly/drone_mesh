@@ -15,6 +15,7 @@ pub const REQUEST_DATA_STREAM: u32 = 66;
 pub const MISSION_ITEM_INT: u32 = 73;
 pub const COMMAND_LONG: u32 = 76;
 pub const COMMAND_ACK: u32 = 77;
+pub const SET_POSITION_TARGET_GLOBAL_INT: u32 = 86;
 pub const TIMESYNC: u32 = 111;
 pub const EKF_STATUS_REPORT: u32 = 193;
 pub const STATUSTEXT: u32 = 253;
@@ -31,7 +32,9 @@ pub const CMD_ARM: u16 = 400;
 pub const CMD_MESSAGE_INTERVAL: u16 = 511;
 
 pub const MODE_AUTO: u32 = 3;
+pub const MODE_GUIDED: u32 = 4;
 pub const MODE_RTL: u32 = 6;
+pub const MODE_AVOID: u32 = 19;
 pub const MODE_FOLLOW: u32 = 23;
 pub const PREARM_OK: u32 = 0x1000_0000;
 pub const GCS_SYSTEM: u8 = 255;
@@ -52,6 +55,7 @@ const MESSAGES: &[(u32, u8, usize)] = &[
     (MISSION_ITEM_INT, 38, 38),
     (COMMAND_LONG, 152, 33),
     (COMMAND_ACK, 143, 10),
+    (SET_POSITION_TARGET_GLOBAL_INT, 5, 53),
     (TIMESYNC, 34, 18),
     (EKF_STATUS_REPORT, 71, 26),
     (STATUSTEXT, 83, 54),
@@ -263,6 +267,13 @@ impl Writer {
     pub fn request_streams(&mut self, target: u8, hz: u16) -> Vec<u8> {
         self.frame(REQUEST_DATA_STREAM, Body::new().u16(hz).u8(target).u8(1).u8(0).u8(1))
     }
+    /// Fly at this velocity: north, east and down in m/s.
+    pub fn velocity(&mut self, target: u8, ms: u32, v: crate::Vec3) -> Vec<u8> {
+        let b = Body::new().u32(ms).i32(0).i32(0).f32(0.0).f32(v.x as f32).f32(v.y as f32).f32(v.z as f32);
+        let b = (0..5).fold(b, |b, _| b.f32(0.0));
+        // Use only the velocity; frame 5 is the global one.
+        self.frame(SET_POSITION_TARGET_GLOBAL_INT, b.u16(0x0DC7).u8(target).u8(1).u8(5))
+    }
     pub fn mission_count(&mut self, target: u8, count: u16) -> Vec<u8> {
         self.frame(MISSION_COUNT, Body::new().u16(count).u8(target).u8(1).u8(0))
     }
@@ -329,6 +340,7 @@ mod tests {
         got += &format!("{}\n", hex(w.command_ack(400, 0)));
         got += &format!("{}\n", hex(w.sys_status(PREARM_OK, 12.5)));
         got += &format!("{}\n", hex(w.attitude(1000, 0.1, 0.2, 0.3)));
+        got += &format!("{}\n", hex(w.velocity(3, 5000, crate::math::v3(1.5, -2.0, 0.5))));
         assert_eq!(got.trim(), include_str!("../testdata/pymavlink.txt").trim());
     }
 }

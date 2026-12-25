@@ -6,3 +6,4 @@
 /measurements/*/
 .DS_Store
 __pycache__/
+/maps/*/
