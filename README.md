@@ -133,6 +133,39 @@ tests `etx_speed` was no better than `etx`.
 any other messages between them. If a follower hears nothing for 3 seconds, ArduPilot stops following.
 If the ground station loses the leader for 10 seconds, it calls the follower home.
 
+**Keeping drones apart:** drones that touch crash. Set `avoidance.method`:
+
+| Value | Does |
+| --- | --- |
+| `off` | Nothing. The default |
+| `ardupilot` | Uses ArduPilot's own avoidance, meant for crewed aircraft. Needs its developer option, which is set for you |
+| `agree` | Each drone tells the others the height it will use, and the higher number gives way |
+
+Both need `drone_messages.position_hz` of 1 or more. Results with real ArduPilot in light wind. Every run
+has its own speeds, heights and timing, and "lost" is the share of position messages not heard:
+
+| Scenario | Method | Lost | Runs | Collided | Closest | All drones finished |
+| --- | --- | --- | --- | --- | --- | --- |
+| Head-on | `off` | 0% | 20 | 9 | hit | 11 |
+| Head-on | `ardupilot` | 0% | 100 | 0 | 5.8 m | 83 |
+| Head-on | `agree` | 0% | 100 | 0 | 6.1 m | 100 |
+| Head-on | `ardupilot` | 98% | 20 | 0 | 1.8 m | 20 |
+| Head-on | `agree` | 98% | 20 | 2 | hit | 18 |
+| Crossing | `off` | 0% | 20 | 0 | 1.5 m | 20 |
+| Crossing | `ardupilot` | 0% | 100 | 0 | 12.1 m | 79 |
+| Crossing | `agree` | 0% | 100 | 0 | 6.9 m | 100 |
+| Crossing | `ardupilot` | 98% | 20 | 0 | 5.7 m | 20 |
+| Crossing | `agree` | 98% | 20 | 0 | 1.5 m | 20 |
+| Ten swap places | `off` | 0% | 20 | 20 | hit | 0 |
+| Ten swap places | `ardupilot` | 0% | 10 | 0 | 3.8 m | 0 |
+| Ten swap places | `agree` | 0% | 100 | 0 | 2.6 m | 100 |
+| Ten swap places | `agree` | 60% | 20 | 0 | 2.3 m | 20 |
+| Ten swap places | `agree` | 90% | 20 | 1 | hit | 19 |
+
+With two drones, neither method had a collision at 60% or 90% lost (20 runs each). No collision in 100 runs
+still allows a true rate of up to about 3%. `ardupilot` runs that did not finish reached the scenario's time limit
+while still dodging. Repeat these with `python3 analysis/compare_avoidance.py`.
+
 **Following a log:** a `path` drone can copy a flight log exactly. Use `track = "file.csv"` instead of `route`. The
 columns are those of `trajectory.csv`.
 
