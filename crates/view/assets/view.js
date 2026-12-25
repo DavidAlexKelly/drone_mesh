@@ -252,10 +252,11 @@ function index(time) {
 }
 
 const marks = [];
-const KIND = { crashed: ['--lost', 'Crash'], avoiding: ['--weak', 'Giving way'], route_change: ['--sat', 'Link change'], scheduled: ['--soft', 'Planned event'], warning: ['--soft', 'Warning'], autopilot: ['--lost', 'Autopilot'] };
+const KIND = { crashed: '--lost', near_miss: '--lost', avoiding: '--weak', route_change: '--sat', scheduled: '--soft', warning: '--soft', autopilot: '--lost' };
 function words([, n, kind, text]) {
   const who = n ? `Drone ${n}` : 'Ground station';
   if (kind === 'crashed') return `${who} crashed: ${text}`;
+  if (kind === 'near_miss') return `${who} ${text}`;
   if (kind === 'avoiding') return `${who} gives way: ${text}`;
   if (kind === 'route_change') {
     const m = text.match(/^(\d+) to (\d+): \w+ -> (\w+)/);
@@ -268,7 +269,7 @@ function drawMarks() {
   $('marks').replaceChildren(...marks.map(m => {
     const b = document.createElement('b');
     b.style.left = `${m[0] / end * 100}%`;
-    b.style.background = `var(${(KIND[m[2]] || KIND.warning)[0]})`;
+    b.style.background = `var(${KIND[m[2]] || KIND.warning})`;
     b.title = `${clock(m[0])}  ${words(m)}`;
     b.onclick = () => { t = Math.max(0, m[0] - 3); live = false; };
     return b;

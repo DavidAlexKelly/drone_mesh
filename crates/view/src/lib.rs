@@ -147,7 +147,7 @@ impl Artist {
 /// Whether an event is worth a mark on the time line.
 pub fn worth_marking(kind: &str, text: &str) -> bool {
     match kind {
-        "crashed" | "avoiding" | "route_change" | "scheduled" | "warning" => true,
+        "crashed" | "near_miss" | "avoiding" | "route_change" | "scheduled" | "warning" => true,
         "autopilot" => ["ailsafe", "Glitch", "Thrust Loss"].iter().any(|w| text.contains(w)),
         _ => false,
     }

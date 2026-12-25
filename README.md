@@ -65,7 +65,7 @@ dronemesh view runs/<folder>                          # afterwards; the latest r
 
 It shows the ground, buildings, trees, drones, radio links and satellite links. Click a drone, or press
 its number, for its details and the satellites above it. Drag to turn, scroll to zoom. The coloured
-marks on the time line are crashes, link changes and drones giving way. Watching never changes the
+marks on the time line are crashes, near misses, link changes and drones giving way. Watching never changes the
 results. Only your own computer can open the page. A run made without `--view` can still be watched
 later, but does not show where satellites are.
 

@@ -403,7 +403,11 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
                 (p.was_armed && !p.summary.crashed && -st.pos.z - world.ground(st.pos.x, st.pos.y) > 1.0).then_some(st.pos)
             })
             .collect();
+        let known = encounters.done.len();
         let hits = encounters.update(now, &flying_at);
+        for e in encounters.done[known..].iter().filter(|e| !e.collided) {
+            rec.event(secs(now), e.a, "near_miss", &format!("came within {:.1} m of drone {}", e.closest_m, e.b))?;
+        }
         for &(a, b) in &hits {
             for (me, other) in [(a, b), (b, a)] {
                 let p = &mut progress[me];
