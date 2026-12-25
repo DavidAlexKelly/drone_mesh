@@ -47,6 +47,8 @@ impl Network for Simple {
                 let wall = self.blocked.get(&(a.id.min(b.id), a.id.max(b.id))).copied().unwrap_or(0.0) as f64;
                 let reason = if !a.radio_on || !b.radio_on {
                     Reason::RadioOff
+                } else if a.jam_dbm.max(b.jam_dbm) > self.c.jammed_above_dbm {
+                    Reason::Jammed
                 } else if self.c.range_m > 0.0 && (a.pos - b.pos).norm() > self.c.range_m {
                     Reason::OutOfRange
                 } else if wall > self.c.blocked_above_db {
@@ -76,7 +78,7 @@ mod tests {
     use dm_core::math::{v3, Vec3};
     use dm_core::{NodeState, PacketMeta, PairLoss};
     fn node(id: NodeId, north: f64) -> NodeState {
-        NodeState { id, pos: v3(north, 0.0, 0.0), vel: Vec3::ZERO, antenna: v3(0.0, 0.0, -1.0), radio_on: true, satellite_on: true }
+        NodeState { id, pos: v3(north, 0.0, 0.0), vel: Vec3::ZERO, antenna: v3(0.0, 0.0, -1.0), radio_on: true, satellite_on: true, jam_dbm: dm_core::NO_JAMMING }
     }
     fn packets(n: u64, dst: NodeId) -> Vec<PacketMeta> {
         (0..n).map(|id| PacketMeta { id, src: 1, dst, bytes: 125, sent: 0 }).collect()

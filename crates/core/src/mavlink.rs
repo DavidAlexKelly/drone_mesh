@@ -34,6 +34,7 @@ pub const CMD_MESSAGE_INTERVAL: u16 = 511;
 pub const MODE_AUTO: u32 = 3;
 pub const MODE_GUIDED: u32 = 4;
 pub const MODE_RTL: u32 = 6;
+pub const MODE_LAND: u32 = 9;
 pub const MODE_AVOID: u32 = 19;
 pub const MODE_FOLLOW: u32 = 23;
 pub const PREARM_OK: u32 = 0x1000_0000;

@@ -30,6 +30,8 @@ pub struct Launch<'a> {
     pub airframe: Airframe,
     pub params: &'a BTreeMap<String, f64>,
     pub failsafe: GcsFailsafe,
+    /// Seconds without the ground station before that happens.
+    pub failsafe_s: f64,
     pub follow: Option<Follow>,
     /// Settings from the simulator itself. The scenario's own `params` win.
     pub extra: Vec<(&'static str, f64)>,
@@ -287,6 +289,7 @@ fn parameters(l: &Launch) -> String {
         ("FRAME_CLASS", 1.0),
         ("FRAME_TYPE", 1.0), // X
         ("FS_GCS_ENABLE", failsafe),
+        ("FS_GCS_TIMEOUT", l.failsafe_s),
         ("AUTO_OPTIONS", 3.0), // arm and take off in Auto without a pilot
         ("MOT_THST_EXPO", a.thrust_expo),
         ("MOT_THST_HOVER", a.hover_throttle.clamp(0.125, 0.6875)),

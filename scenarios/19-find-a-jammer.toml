@@ -1,0 +1,39 @@
+# Ten drones look for a hidden jammer over open ground. The seed decides where it is.
+# Compare the ways to search:  --set search.method=sweep   or   bold
+schema = 1
+name = "find-a-jammer"
+seed = 1
+duration_s = 700
+
+[ground]
+position = [-430, 0]
+ping_every_s = 0
+
+# These drones are simple but fast to simulate. For real autopilots, use kind = "arducopter".
+[[vehicles]]
+kind = "path"
+count = 10
+formation = { type = "line", spacing_m = 12, start = [-420, -54] }
+speed_ms = 8
+# A drone that hears nothing for this long lands where it is, and counts as lost.
+gcs_failsafe = "land"
+gcs_failsafe_s = 30
+
+[[jammers]]
+power_dbm = 16
+
+[search]
+method = "cautious"
+
+[drone_messages]
+position_hz = 1
+
+[network]
+backend = "ns3"
+routing = "etx"
+preset = "open_field"
+max_hops = 12
+tx_power_dbm = 20
+
+[link_policy]
+kind = "mesh_only"

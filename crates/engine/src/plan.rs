@@ -22,6 +22,7 @@ pub fn plans(l: &Loaded, map: Option<&Map>) -> Vec<Plan> {
     let clear = l.scenario.world.keep_clear_m;
     let ground = |n: f64, e: f64| map.map_or(0.0, |m| m.ground(n, e));
     let mut out: Vec<Plan> = vec![];
+    let searching = l.scenario.search.method != dm_config::SearchMethod::Off;
     for g in &l.scenario.vehicles {
         for i in 0..g.count {
             let [mut n, mut e] = g.formation.position(i);
@@ -34,6 +35,14 @@ pub fn plans(l: &Loaded, map: Option<&Map>) -> Vec<Plan> {
                 lift(m, start, &mut route, g.finish == Finish::Rtl, clear);
             }
             out.push(Plan { start, route });
+        }
+    }
+    if searching {
+        // Straight up to its own height, then wait for the search to take over.
+        let who: Vec<bool> = l.scenario.vehicles.iter().flat_map(|g| std::iter::repeat_n(g.searches(), g.count)).collect();
+        let z = crate::search::heights(l, out.iter().zip(&who).filter(|p| *p.1).map(|p| p.0.start));
+        for ((p, _), z) in out.iter_mut().zip(&who).filter(|p| *p.1).zip(z) {
+            p.route = vec![(v3(p.start.x, p.start.y, z), 30_000.0)];
         }
     }
     out

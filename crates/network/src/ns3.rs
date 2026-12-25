@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 pub const MAGIC: u32 = 0x4853_4D44; // "DMSH"
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 const HELLO: u8 = 0;
 const STEP: u8 = 1;
 const RESULT: u8 = 2;
@@ -132,6 +132,7 @@ impl Network for Ns3 {
         for n in nodes {
             b.extend(n.id.to_le_bytes());
             b.push(n.radio_on as u8);
+            b.extend(n.jam_dbm.to_le_bytes());
             // ns-3 uses z for height, so the "down" axis is flipped.
             for v in [n.pos, n.vel, n.antenna] {
                 for x in [v.x, v.y, -v.z] {
@@ -178,6 +179,7 @@ impl Network for Ns3 {
                 4 => Reason::QueueFull,
                 5 => Reason::TooOld,
                 6 => Reason::RadioOff,
+                7 => Reason::Jammed,
                 _ => bail!("the ns-3 adapter gave unknown reason {why}"),
             };
             lost.push(Loss { id, reason, node });

@@ -48,6 +48,10 @@ pub struct Scenario {
     pub collisions: Collisions,
     #[serde(default)]
     pub avoidance: Avoidance,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jammers: Vec<Jammer>,
+    #[serde(default)]
+    pub search: Search,
     #[serde(default)]
     pub events: Vec<Event>,
     #[serde(default)]
@@ -197,9 +201,12 @@ pub struct VehicleGroup {
     pub speed_ms: f64,
     #[serde(default = "default_finish")]
     pub finish: Finish,
-    /// What ArduPilot does after 5 seconds without a ground station heartbeat.
+    /// What ArduPilot does when it stops hearing the ground station.
     #[serde(default = "default_failsafe")]
     pub gcs_failsafe: GcsFailsafe,
+    /// How long without hearing the ground station before it does that. ArduPilot allows 2 to 120.
+    #[serde(default = "default_failsafe_s")]
+    pub gcs_failsafe_s: f64,
     /// Extra ArduPilot parameters.
     #[serde(default)]
     pub params: BTreeMap<String, f64>,
@@ -223,6 +230,9 @@ fn default_speed() -> f64 {
 }
 fn default_finish() -> Finish {
     Finish::Rtl
+}
+fn default_failsafe_s() -> f64 {
+    5.0
 }
 fn default_failsafe() -> GcsFailsafe {
     GcsFailsafe::Rtl
@@ -375,6 +385,8 @@ settings!(
         range_m: f64 = 0.0,
         /// Packets are lost when terrain or buildings add more than this.
         blocked_above_db: f64 = 15.0,
+        /// Packets are lost when jamming at either end is stronger than this.
+        jammed_above_dbm: f64 = -80.0,
     }
 );
 
@@ -659,6 +671,91 @@ pub struct Event {
     pub node: Option<u16>,
 }
 
+/// Something that floods the mesh's channel with noise.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Jammer {
+    /// Metres north and east of the site. Leave out for a random open place in `search.size_m`,
+    /// which changes with the seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<[f64; 2]>,
+    /// Above the ground, or above the roof if it is on a building.
+    #[serde(default = "jammer_height")]
+    pub height_m: f64,
+    /// Total power in the mesh's channel, sent equally in all directions.
+    #[serde(default = "jammer_power")]
+    pub power_dbm: f64,
+    #[serde(default)]
+    pub from_s: f64,
+    #[serde(default = "for_ever")]
+    pub to_s: f64,
+    /// Local ups and downs that no map predicts: their typical size, and the distance at which
+    /// they still share 37%, the usual definition.
+    #[serde(default = "shadowing")]
+    pub shadowing_db: f64,
+    #[serde(default = "shadowing_distance")]
+    pub shadowing_distance_m: f64,
+}
+fn jammer_height() -> f64 {
+    2.0
+}
+fn jammer_power() -> f64 {
+    20.0
+}
+fn for_ever() -> f64 {
+    1e9
+}
+fn shadowing() -> f64 {
+    4.0
+}
+fn shadowing_distance() -> f64 {
+    30.0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMethod {
+    Off,
+    /// Fly back and forth over the whole area, whatever happens.
+    Sweep,
+    /// Go where the map is least certain, but only where a link home should survive, and back out
+    /// soon after losing contact.
+    Cautious,
+    /// Go where the map is least certain, and back out only after a longer silence.
+    Bold,
+}
+
+settings!(
+    /// Finding a jammer. Drones in a group with no route, mission or track take part.
+    Search {
+        method: SearchMethod = SearchMethod::Off,
+        /// Middle of the square to search, in metres north and east of the site, and its side.
+        centre: [f64; 2] = [0.0, 0.0],
+        size_m: f64 = 800.0,
+        /// The first drone's height above its start, and how much higher each of the others flies.
+        height_m: f64 = 70.0,
+        height_step_m: f64 = 5.0,
+        /// Everyone heads home after this long, or once the jammer is placed this closely (as the
+        /// radius that holds 90% of the chance).
+        time_s: f64 = 420.0,
+        good_enough_m: f64 = 25.0,
+        /// Largest accepted chance of losing the link, and seconds of silence before backing out.
+        /// Negative means the method's own: 0.1 and 4 for `cautious`, 1 and 15 for `bold`.
+        max_risk: f64 = -1.0,
+        retreat_after_s: f64 = -1.0,
+        /// Typical random error of one noise reading, and a fixed error that differs by drone.
+        reading_error_db: f64 = 2.0,
+        reading_bias_db: f64 = 1.0,
+        /// How wrong the drones expect their own prediction of signal loss to be.
+        model_error_db: f64 = 6.0,
+        /// Whether the drones carry the site map and allow for buildings, hills and trees.
+        know_the_map: bool = true,
+        /// Side of a map square, and the noise that counts as jammed when scoring.
+        grid_m: f64 = 25.0,
+        jammed_above_dbm: f64 = -80.0,
+    }
+);
+
 settings!(RecordCfg {
     /// Position samples per second for each drone.
     trajectory_hz: f64 = 10.0,
@@ -666,6 +763,13 @@ settings!(RecordCfg {
     /// Keep ArduPilot's own flight logs and console output.
     autopilot_logs: bool = false,
 });
+
+impl VehicleGroup {
+    /// Whether it takes part in a search, if there is one.
+    pub fn searches(&self) -> bool {
+        self.route.is_empty() && self.mission.is_none() && self.track.is_none()
+    }
+}
 
 impl Scenario {
     pub fn vehicle_count(&self) -> usize {
@@ -709,8 +813,8 @@ impl Scenario {
         for (i, v) in self.vehicles.iter().enumerate() {
             let at = format!("vehicles.{i}");
             need(
-                !v.route.is_empty() as u8 + v.mission.is_some() as u8 + v.track.is_some() as u8 == 1,
-                format!("{at}: give one of `route`, `mission` or `track`"),
+                !v.route.is_empty() as u8 + v.mission.is_some() as u8 + v.track.is_some() as u8 == 1 || (v.searches() && self.search.method != SearchMethod::Off),
+                format!("{at}: give one of `route`, `mission` or `track`, or turn `search` on"),
             );
             need(
                 v.route.iter().all(|w| (3..=4).contains(&w.len()) && w[2] > 0.0),
@@ -722,6 +826,7 @@ impl Scenario {
             if let Formation::List { positions } = &v.formation {
                 need(positions.len() >= v.count, format!("{at}.formation.positions: {} given for {} drones", positions.len(), v.count));
             }
+            need((2.0..=120.0).contains(&v.gcs_failsafe_s), format!("{at}.gcs_failsafe_s: use 2 to 120"));
             need(v.params.keys().all(|k| k.len() <= 16), format!("{at}.params: ArduPilot names have at most 16 letters"));
             let a = &v.airframe;
             need(
@@ -820,6 +925,18 @@ impl Scenario {
         need(c.drone_size_m > 0.0 && c.near_miss_m >= c.drone_size_m, "collisions: near_miss_m must be at least drone_size_m, and both above 0".into());
         need(a.distance_m > 0.0 && a.height_m > 0.0 && (1.0..=60.0).contains(&a.look_ahead_s), "avoidance: distances must be above 0 and look_ahead_s 1 to 60".into());
         need(a.method == Avoid::Off || m.position_hz >= 1.0, "drone_messages.position_hz: avoidance needs at least 1".into());
+        for (i, j) in self.jammers.iter().enumerate() {
+            need(j.shadowing_db >= 0.0 && j.shadowing_distance_m > 0.0, format!("jammers.{i}: shadowing must be 0 or more, over a distance above 0"));
+            need((-50.0..=70.0).contains(&j.power_dbm), format!("jammers.{i}.power_dbm: use -50 to 70"));
+        }
+        let q = &self.search;
+        if q.method != SearchMethod::Off {
+            need(self.vehicles.iter().any(|v| v.searches()), "search: at least one group of drones must have no `route`".into());
+            need((100.0..=3000.0).contains(&q.size_m) && (10.0..=100.0).contains(&q.grid_m), "search: size_m can be 100 to 3000 and grid_m 10 to 100".into());
+            need(q.height_m >= 5.0 && q.height_step_m >= 0.0, "search: height_m must be 5 or more and height_step_m 0 or more".into());
+            need(q.max_risk <= 1.0 && q.reading_error_db > 0.0 && q.model_error_db > 0.0, "search: check max_risk and the errors".into());
+            need(self.avoidance.method == Avoid::Off, "avoidance.method: searching drones keep apart by height, so leave this off".into());
+        }
         need(self.record.trajectory_hz > 0.0, "record.trajectory_hz: must be above 0".into());
         p
     }

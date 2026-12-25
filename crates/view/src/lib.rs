@@ -63,6 +63,8 @@ pub struct Artist {
     /// How each drone's packets last travelled, and how long they took in ms.
     links: BTreeMap<NodeId, (&'static str, f64)>,
     notes: Vec<(f64, NodeId, String, String)>,
+    /// More JSON for the next picture, starting with a comma.
+    pub extra: String,
 }
 
 impl Artist {
@@ -77,6 +79,11 @@ impl Artist {
         for id in [src, dst].into_iter().filter(|i| *i != 0) {
             self.links.insert(id, (link, ms));
         }
+    }
+
+    /// A broadcast that reached a neighbour.
+    pub fn heard(&mut self, src: NodeId, to: NodeId) {
+        self.hops.entry((src.min(to), src.max(to))).or_default().0 += 1;
     }
 
     /// A packet lost on its way out of `at`. The next hop is not known, only where it was going.
@@ -139,6 +146,7 @@ impl Artist {
             }
             s += "]";
         }
+        s += &std::mem::take(&mut self.extra);
         s += "}";
         s
     }
@@ -147,7 +155,7 @@ impl Artist {
 /// Whether an event is worth a mark on the time line.
 pub fn worth_marking(kind: &str, text: &str) -> bool {
     match kind {
-        "crashed" | "near_miss" | "avoiding" | "route_change" | "scheduled" | "warning" => true,
+        "crashed" | "backing_out" | "heading_home" | "search_over" | "near_miss" | "avoiding" | "route_change" | "scheduled" | "warning" => true,
         "autopilot" => ["ailsafe", "Glitch", "Thrust Loss"].iter().any(|w| text.contains(w)),
         _ => false,
     }

@@ -40,12 +40,24 @@ using namespace ns3;
 namespace
 {
 constexpr uint32_t MAGIC = 0x48534D44;
-constexpr uint16_t VERSION = 2;
+constexpr uint16_t VERSION = 3;
 constexpr uint8_t HELLO = 0;
 constexpr uint8_t STEP = 1;
 constexpr uint8_t RESULT = 2;
 constexpr uint16_t PORT = 9000;
 constexpr uint16_t EVERYONE = 0xFFFF;
+
+/// Heat over a 20 MHz channel at 290 K, and what a typical receiver adds.
+constexpr double HEAT_DBM = -100.97;
+constexpr double RECEIVER_DB = 7;
+/// Wi-Fi holds back while it hears this much power.
+constexpr double WIFI_WAITS_DBM = -62;
+
+double
+AddDb(double a, double b)
+{
+    return 10 * std::log10(std::pow(10, a / 10) + std::pow(10, b / 10));
+}
 
 /// Why a packet was lost. The coordinator has the same list.
 enum Reason : uint8_t
@@ -56,12 +68,14 @@ enum Reason : uint8_t
     QUEUE_FULL = 4,
     TOO_OLD = 5, // waited too long to be sent
     RADIO_OFF = 6,
+    JAMMED = 7, // the sender's radio never finds a quiet moment
 };
 
 struct Aim
 {
     Vector antenna{0, 0, 1};
     bool on{true};
+    double jam{-200};
 };
 
 /// Distance loss, a tilting rod antenna at each end, and an on/off switch per radio.
@@ -131,7 +145,7 @@ class DroneLoss : public PropagationLossModel
         for (const auto* m : {PeekPointer(a), PeekPointer(b)})
         {
             auto it = aims.find(m);
-            if (it != aims.end() && !it->second.on)
+            if (it != aims.end() && (!it->second.on || it->second.jam >= WIFI_WAITS_DBM))
             {
                 return -1000.0;
             }
@@ -470,10 +484,10 @@ class RoutingFactory : public Ipv4RoutingHelper
 
 /// Chance that one frame gets through, from its average strength and the fading model.
 double
-Success(double dbm, double steadiness)
+Success(double dbm, double steadiness, double jam)
 {
-    // ns-3's radios notice nothing weaker than this.
-    constexpr double NEEDED = -82;
+    // ns-3's radios notice nothing weaker than this, and need about 5 dB more than the noise.
+    const double NEEDED = std::max(-82.0, AddDb(HEAT_DBM + RECEIVER_DB, jam) + 5);
     if (steadiness <= 0)
     {
         return dbm >= NEEDED ? 1 : 0;
@@ -870,6 +884,7 @@ main(int argc, char* argv[])
         {
             const auto id = link.Get<uint16_t>();
             const bool on = link.Get<uint8_t>() != 0;
+            const auto jam = link.Get<double>();
             double v[9];
             for (double& x : v)
             {
@@ -879,7 +894,14 @@ main(int argc, char* argv[])
             {
                 where[id]->SetPosition(Vector(v[0], v[1], v[2]));
                 where[id]->SetVelocity(Vector(v[3], v[4], v[5]));
-                loss->aims[PeekPointer(where[id])] = Aim{Vector(v[6], v[7], v[8]), on};
+                Aim& aim = loss->aims[PeekPointer(where[id])];
+                if (jam != aim.jam)
+                {
+                    // Jamming is noise that this receiver cannot tell from its own.
+                    const double figure = AddDb(HEAT_DBM + RECEIVER_DB, jam) - HEAT_DBM;
+                    DynamicCast<WifiNetDevice>(meshDevices.Get(id))->GetPhy()->SetAttribute("RxNoiseFigure", DoubleValue(figure));
+                }
+                aim = Aim{Vector(v[6], v[7], v[8]), on, jam};
             }
         }
         const auto pairs = link.Get<uint32_t>();
@@ -914,7 +936,7 @@ main(int argc, char* argv[])
                     const auto* pb = PeekPointer(where[b]);
                     if (loss->aims[pa].on && loss->aims[pb].on)
                     {
-                        const double p = Success(power - loss->Loss(pa, pb), nakagami);
+                        const double p = Success(power - loss->Loss(pa, pb), nakagami, std::max(loss->aims[pa].jam, loss->aims[pb].jam));
                         cost[a][b] = cost[b][a] = p > 0.1 ? 1 / (p * p) : 0;
                     }
                 }
@@ -940,6 +962,11 @@ main(int argc, char* argv[])
             if (!loss->aims[PeekPointer(where[src])].on)
             {
                 g_lost.push_back({id, RADIO_OFF, src});
+                continue;
+            }
+            if (loss->aims[PeekPointer(where[src])].jam >= WIFI_WAITS_DBM)
+            {
+                g_lost.push_back({id, JAMMED, src});
                 continue;
             }
             const Ipv4Address to =

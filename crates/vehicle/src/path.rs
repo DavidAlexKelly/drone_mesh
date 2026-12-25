@@ -23,6 +23,9 @@ pub struct PathStart {
     pub position_hz: f64,
     /// Logged positions to copy instead of flying the route.
     pub track: Vec<TrackPoint>,
+    /// For a searching drone, which obeys changes of mode: what it does after this many seconds
+    /// without hearing the ground station.
+    pub obeys: Option<(dm_config::GcsFailsafe, f64)>,
 }
 
 /// One line of a flight log: seconds from the start, place relative to the site, and attitude.
@@ -83,6 +86,9 @@ pub struct PathVehicle {
     /// When simulated time began, on this vehicle's clock.
     began_us: Option<u64>,
     attitude: [f64; 3],
+    /// Velocity last asked for in Guided mode, and when.
+    told: (Vec3, u64),
+    heard_us: u64,
     wait: f64,
     armed: bool,
     crashed: bool,
@@ -114,6 +120,8 @@ impl PathVehicle {
             leg: 0,
             began_us: None,
             attitude: [0.0; 3],
+            told: (Vec3::ZERO, 0),
+            heard_us: 0,
             wait: 0.0,
             armed: false,
             crashed: false,
@@ -154,6 +162,24 @@ impl Vehicle for PathVehicle {
             if t >= last {
                 self.armed = false;
             }
+        } else if self.armed && self.s.obeys.is_some() && [mav::MODE_GUIDED, mav::MODE_LAND, mav::MODE_RTL].contains(&self.mode) {
+            let away = v3(self.s.start.x - self.pos.x, self.s.start.y - self.pos.y, 0.0);
+            let want = match self.mode {
+                // ArduPilot stops too when commands stop coming.
+                mav::MODE_GUIDED if self.time_us < self.told.1 + 3_000_000 => self.told.0,
+                mav::MODE_RTL if away.norm() > 1.0 => away * (self.s.speed_ms.min(away.norm()) / away.norm()),
+                mav::MODE_LAND | mav::MODE_RTL => v3(0.0, 0.0, if -self.pos.z - ground > 10.0 { 2.5 } else { 0.8 }),
+                _ => Vec3::ZERO,
+            };
+            // About as brisk as ArduPilot.
+            let change = want - before;
+            self.vel = before + change * (2.5 * dt / change.norm().max(2.5 * dt));
+            self.pos += self.vel * dt;
+            if self.pos.z >= -ground {
+                self.pos.z = -ground;
+                self.vel = Vec3::ZERO;
+                self.armed = self.mode == mav::MODE_GUIDED;
+            }
         } else if self.armed && self.wait > 0.0 {
             self.wait -= dt;
         } else if self.armed && self.leg < self.legs.len() {
@@ -170,6 +196,17 @@ impl Vehicle for PathVehicle {
             } else {
                 self.vel = gap * (self.s.speed_ms / gap.norm());
                 self.pos += self.vel * dt;
+            }
+        }
+        if let Some((act, after_s)) = self.s.obeys.filter(|_| self.armed) {
+            let mode = match act {
+                dm_config::GcsFailsafe::Off => self.mode,
+                dm_config::GcsFailsafe::Rtl => mav::MODE_RTL,
+                dm_config::GcsFailsafe::Land => mav::MODE_LAND,
+            };
+            if self.mode != mode && self.mode != mav::MODE_LAND && self.time_us > self.heard_us + (after_s * 1e6) as u64 {
+                self.mode = mode;
+                self.out.push(self.writer.heartbeat(2, 3, 209, self.mode));
             }
         }
         let every = 1_000_000 / self.s.telemetry_hz as u64;
@@ -202,10 +239,18 @@ impl Vehicle for PathVehicle {
         self.split.push(bytes, &mut frames);
         for m in frames.iter().filter_map(|f| mav::parse(f)) {
             match m.id {
+                mav::HEARTBEAT => self.heard_us = self.time_us,
+                mav::SET_POSITION_TARGET_GLOBAL_INT => self.told = (v3(m.f32(16) as f64, m.f32(20) as f64, m.f32(24) as f64), self.time_us),
                 mav::COMMAND_LONG => {
                     let cmd = m.u16(28);
                     match cmd {
-                        mav::CMD_SET_MODE => self.mode = m.f32(4) as u32,
+                        mav::CMD_SET_MODE => {
+                            self.mode = m.f32(4) as u32;
+                            if self.s.obeys.is_some() {
+                                // Said at once, as ArduPilot does.
+                                self.out.push(self.writer.heartbeat(2, 3, 209, self.mode));
+                            }
+                        }
                         mav::CMD_ARM if self.leg == 0 => self.armed = m.f32(0) == 1.0,
                         _ => {}
                     }
@@ -239,6 +284,7 @@ impl Vehicle for PathVehicle {
     }
     fn clock_starts(&mut self) {
         self.began_us = Some(self.time_us);
+        self.heard_us = self.time_us;
     }
     fn wants_mission(&self) -> bool {
         false

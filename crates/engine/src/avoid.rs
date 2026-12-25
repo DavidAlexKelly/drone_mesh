@@ -129,7 +129,7 @@ struct Track {
     intent: Intent,
 }
 
-fn read(site: Geo, frame: &[u8]) -> Option<(Vec3, Vec3)> {
+pub(crate) fn read(site: Geo, frame: &[u8]) -> Option<(Vec3, Vec3)> {
     let m = mav::parse(frame).filter(|m| m.valid && m.id == mav::GLOBAL_POSITION_INT)?;
     let deg = |at| m.u32(at) as i32 as f64 / 1e7;
     let g = Geo { lat_deg: deg(4), lon_deg: deg(8), alt_m: m.u32(12) as i32 as f64 / 1000.0 };

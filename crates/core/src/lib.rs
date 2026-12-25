@@ -35,7 +35,16 @@ pub struct NodeState {
     pub antenna: Vec3,
     pub radio_on: bool,
     pub satellite_on: bool,
+    /// Strength of jamming at its mesh radio.
+    pub jam_dbm: f64,
 }
+
+/// Weaker than anything that matters.
+pub const NO_JAMMING: f64 = -200.0;
+/// A mesh radio's own noise over a 20 MHz channel, in dBm: heat plus a typical 7 dB receiver.
+pub const RADIO_NOISE: f64 = -94.0;
+/// Wi-Fi holds back while it hears this much power, so above it a radio never gets to send.
+pub const WIFI_WAITS: f64 = -62.0;
 
 /// A packet as the radio models see it. The payload stays with the coordinator.
 #[derive(Clone, Copy, Debug)]
@@ -90,6 +99,9 @@ pub enum Reason {
     /// Waited too long for its turn on the air.
     TooOld,
     RadioOff,
+    /// Jamming at the sender stops its radio from ever finding a quiet moment, or drowns the
+    /// packet at the receiver.
+    Jammed,
     /// Random loss set in the scenario.
     Random,
     OutOfRange,
@@ -107,6 +119,7 @@ impl Reason {
             Reason::QueueFull => "queue_full",
             Reason::TooOld => "too_old",
             Reason::RadioOff => "radio_off",
+            Reason::Jammed => "jammed",
             Reason::Random => "random",
             Reason::OutOfRange => "out_of_range",
             Reason::Blocked => "blocked",

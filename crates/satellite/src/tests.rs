@@ -65,7 +65,7 @@ fn links_in(extra: &str, w: Arc<dyn World>) -> OrbitLinks {
     OrbitLinks::new(&Loaded { scenario: dm_config::parse(&text, &[]).unwrap(), dir: ".".into() }, w).unwrap()
 }
 fn nodes(on: bool) -> [NodeState; 3] {
-    [0, 1, 2].map(|id| NodeState { id, pos: Vec3::ZERO, vel: Vec3::ZERO, antenna: v3(0.0, 0.0, -1.0), radio_on: true, satellite_on: on })
+    [0, 1, 2].map(|id| NodeState { id, pos: Vec3::ZERO, vel: Vec3::ZERO, antenna: v3(0.0, 0.0, -1.0), radio_on: true, satellite_on: on, jam_dbm: dm_core::NO_JAMMING })
 }
 fn go(s: &mut OrbitLinks, until: Time, send: &[PacketMeta]) -> Traffic {
     s.advance(&Step { until, nodes: &nodes(true), send, blocked: &[] }).unwrap()

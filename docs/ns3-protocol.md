@@ -11,7 +11,7 @@ All numbers are little-endian. Every message starts with a 4-byte body length an
 | Field | Type |
 | --- | --- |
 | magic `0x48534D44` | u32 |
-| protocol version, now 2 | u16 |
+| protocol version, now 3 | u16 |
 
 **STEP (kind 1), coordinator → network**
 
@@ -21,6 +21,7 @@ All numbers are little-endian. Every message starts with a 4-byte body length an
 | number of nodes | u16 |
 | per node: id | u16 |
 | per node: radio on (1) or off (0) | u8 |
+| per node: jamming at its radio, dBm. -200 means none | f64 |
 | per node: position, velocity, antenna direction | 9 × f64 |
 | number of blocked pairs | u32 |
 | per pair: the two node ids | 2 × u16 |
@@ -51,7 +52,7 @@ to `65535` is a broadcast for direct neighbours, and is not passed on.
 | per packet: node that lost it | u16 |
 
 A broadcast arrives once for each node that heard it. Reasons are 1 no route, 2 looped, 3 no reply
-after repeated tries, 4 queue full, 5 waited too long, 6 radio off. Reporting losses is optional: the
+after repeated tries, 4 queue full, 5 waited too long, 6 radio off, 7 jammed. Reporting losses is optional: the
 coordinator gives up on a packet after 10 seconds and marks its reason unknown. An arrival counts
 even if a loss was reported first, because only the acknowledgement may have been lost.
 

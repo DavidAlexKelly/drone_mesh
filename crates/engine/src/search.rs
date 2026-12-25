@@ -1,0 +1,846 @@
+//! Drones that look for a jammer together. Everything here uses only what a real drone would have:
+//! its own position and noise meter, and whatever reached it over the mesh.
+use crate::avoid::read;
+use crate::belief::{Estimate, Guess, Report, Squares, Store};
+use crate::jam::{add_db, Jammers, Loss};
+use anyhow::Result;
+use dm_config::{Loaded, SearchMethod};
+use dm_core::geo::Geo;
+use dm_core::math::{v3, Vec3};
+use dm_core::rng::Rng;
+use dm_core::{from_secs, mavlink as mav, secs, NodeId, Time, World, GROUND, RADIO_NOISE, SECOND};
+use dm_world::Map;
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::Arc;
+
+/// Distance between the crossings of the flying grid.
+const PITCH: f64 = 40.0;
+/// Room kept from buildings, at the side and above.
+const SIDE: f64 = 10.0;
+const ABOVE: f64 = 8.0;
+/// How many possible jammers each decision is checked against.
+const DRAWS: usize = 16;
+/// Signal over noise that a packet needs, plus room for fading. And the weakest that radios notice.
+const MARGIN_DB: f64 = 13.0;
+const WEAKEST_DBM: f64 = -74.0;
+const TICK: Time = SECOND / 5;
+const TALK: Time = SECOND;
+/// A new reading is sent after this distance or time.
+const REPORT_M: f64 = 15.0;
+const REPORT_S: f64 = 5.0;
+const REPORTS_IN_PACKET: usize = 20;
+/// Teammates not heard for this long are not counted on.
+const STALE: Time = 5 * SECOND;
+/// How far around a place where contact broke a careful drone keeps away.
+const BAD_SPOT_M: f64 = 60.0;
+
+/// Where drones may fly: a grid of crossings, without the ways that meet a building.
+struct Grid {
+    at: Vec<(f64, f64)>,
+    ways: Vec<Vec<(usize, f64)>>,
+    /// Crossings inside the area to search come first.
+    inside: usize,
+    /// Height of the lowest drone, as "down".
+    z: f64,
+}
+
+fn clear(map: Option<&Map>, a: (f64, f64), b: (f64, f64), height: f64) -> bool {
+    let Some(m) = map else { return true };
+    let (dn, de) = (b.0 - a.0, b.1 - a.1);
+    let length = dn.hypot(de).max(0.1);
+    let (sn, se) = (-de / length, dn / length);
+    let k = (length / 4.0).ceil();
+    (0..=k as usize).all(|i| {
+        let t = i as f64 / k;
+        [-SIDE, -SIDE / 2.0, 0.0, SIDE / 2.0, SIDE].iter().all(|s| m.top(a.0 + dn * t + sn * s, a.1 + de * t + se * s) < height - ABOVE)
+    })
+}
+
+impl Grid {
+    fn new(centre: [f64; 2], size: f64, homes: &[(f64, f64)], z: f64, map: Option<&Map>) -> Grid {
+        let half = size / 2.0;
+        let reach = |i: usize, sign: f64| {
+            let far = homes.iter().map(|h| (if i == 0 { h.0 } else { h.1 } - centre[i]) * sign).fold(half, f64::max);
+            (far / PITCH).ceil() as i64
+        };
+        let spot = |r: i64, c: i64| (centre[0] + r as f64 * PITCH, centre[1] + c as f64 * PITCH);
+        let mut at: Vec<(f64, f64)> =
+            (-reach(0, -1.0)..=reach(0, 1.0)).flat_map(|r| (-reach(1, -1.0)..=reach(1, 1.0)).map(move |c| spot(r, c))).filter(|p| clear(map, *p, *p, -z)).collect();
+        let within = |p: &(f64, f64)| (p.0 - centre[0]).abs() <= half && (p.1 - centre[1]).abs() <= half;
+        at.sort_by_key(|p| !within(p));
+        let inside = at.iter().filter(|p| within(p)).count();
+        at.extend(homes);
+        let mut ways = vec![vec![]; at.len()];
+        for a in 0..at.len() {
+            for b in 0..a {
+                let d = (at[a].0 - at[b].0).hypot(at[a].1 - at[b].1);
+                if d < PITCH * 1.5 && clear(map, at[a], at[b], -z) {
+                    ways[a].push((b, d));
+                    ways[b].push((a, d));
+                }
+            }
+        }
+        Grid { at, ways, inside, z }
+    }
+
+    fn nearest(&self, p: Vec3) -> usize {
+        let d = |k: usize| (self.at[k].0 - p.x).hypot(self.at[k].1 - p.y);
+        (0..self.at.len()).min_by(|a, b| d(*a).total_cmp(&d(*b))).unwrap_or(0)
+    }
+
+    /// Cheapest ways from a place to every crossing: flying distance, and the crossing before it.
+    /// `extra` makes each metre near a crossing dearer.
+    fn from(&self, map: Option<&Map>, p: Vec3, extra: &[f64]) -> (Vec<f64>, Vec<usize>) {
+        let n = self.at.len();
+        let (mut cost, mut metres, mut before, mut done) = (vec![f64::INFINITY; n], vec![f64::INFINITY; n], vec![usize::MAX; n], vec![false; n]);
+        for k in 0..n {
+            let d = (self.at[k].0 - p.x).hypot(self.at[k].1 - p.y);
+            if d < PITCH * 1.5 && clear(map, (p.x, p.y), self.at[k], -self.z) {
+                (cost[k], metres[k]) = (d * (1.0 + extra[k]), d);
+            }
+        }
+        while let Some(k) = (0..n).filter(|k| !done[*k] && cost[*k].is_finite()).min_by(|a, b| cost[*a].total_cmp(&cost[*b])) {
+            done[k] = true;
+            for &(to, d) in &self.ways[k] {
+                let c = cost[k] + d * (1.0 + extra[to]);
+                if c < cost[to] {
+                    (cost[to], metres[to], before[to]) = (c, metres[k] + d, k);
+                }
+            }
+        }
+        (metres, before)
+    }
+
+    /// The crossings on the way, next one last.
+    fn path(&self, before: &[usize], mut to: usize) -> Vec<(f64, f64)> {
+        let mut out = vec![];
+        while to != usize::MAX {
+            out.push(self.at[to]);
+            to = before[to];
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Phase {
+    Climb,
+    Search,
+    /// Heading home until it hears the ground station again.
+    Back,
+    Home,
+    Down,
+}
+
+/// What one node last heard from another.
+#[derive(Clone, Debug)]
+struct Mate {
+    at: Time,
+    pos: Vec3,
+    goal: (f64, f64),
+    /// Seconds since that node last heard the ground station, directly or through relays.
+    quiet_s: f64,
+    going_home: bool,
+    /// How many reports from each drone it has.
+    has: Vec<u16>,
+}
+
+struct Pilot {
+    id: NodeId,
+    home: Vec3,
+    z: f64,
+    speed: f64,
+    w: mav::Writer,
+    rng: Rng,
+    me: Option<(Vec3, Vec3)>,
+    mode: u32,
+    phase: Phase,
+    /// Still to pass, next one last.
+    path: Vec<(f64, f64)>,
+    goal: (f64, f64),
+    /// For a sweep: crossings still to visit, next one last.
+    lanes: Vec<usize>,
+    next: Time,
+    next_plan: Time,
+    contact: Time,
+    /// It has left its starting place.
+    off: bool,
+    wait_since: Option<Time>,
+    back_since: Option<Time>,
+    bad: Vec<(f64, f64)>,
+    sure_since: Option<Time>,
+    /// Readings since the last report.
+    sum: (Vec3, f64, u32),
+    first: Option<(Vec3, Time)>,
+    reading: f64,
+}
+
+pub struct Event(pub NodeId, pub &'static str, pub String);
+
+#[derive(Debug, Default, Serialize)]
+pub struct Summary {
+    pub method: SearchMethodName,
+    /// Distance from the real jammer to where the ground station's map puts it.
+    pub error_m: f64,
+    /// The same distance for the readings of every drone that came home, joined after landing.
+    pub error_after_landing_m: f64,
+    /// Radius around the estimate that is thought to hold it with 90% chance, and whether it did.
+    pub radius_m: f64,
+    pub inside_radius: bool,
+    pub power_error_db: f64,
+    /// Area jammed in truth and on the map: the shared part divided by the whole, 0 to 1.
+    pub jammed_area_match: f64,
+    /// Share of the searched area that was really jammed.
+    pub jammed_share: f64,
+    /// When the ground station's estimate came within 50 m and stayed there.
+    pub within_50_m_after_s: Option<f64>,
+    pub drones: usize,
+    pub drones_lost: usize,
+    pub lost: Vec<NodeId>,
+    pub times_backed_out: usize,
+    pub reports_at_ground: usize,
+    pub reports_made: usize,
+    pub last_landing_s: f64,
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(transparent)]
+pub struct SearchMethodName(pub String);
+
+pub struct Team {
+    c: dm_config::Search,
+    site: Geo,
+    map: Option<Arc<Map>>,
+    grid: Grid,
+    guess: Guess,
+    stores: Vec<Store>,
+    /// Per node: what it heard from the others.
+    mates: Vec<BTreeMap<NodeId, Mate>>,
+    pilots: Vec<Pilot>,
+    ground: Vec3,
+    tx_dbm: f64,
+    max_risk: f64,
+    retreat: Option<Time>,
+    next_talk: Vec<Time>,
+    /// Expected losses that are asked for again and again: square to crossing, and between crossings.
+    from_square: Vec<f32>,
+    square_to_ground: Vec<f32>,
+    between: Vec<f32>,
+    to_ground: Vec<f32>,
+    backed_out: usize,
+    progress: Vec<(f64, Estimate, usize)>,
+    next_estimate: Time,
+    started: Time,
+    /// The highest drone's height, as "down".
+    top: f64,
+}
+
+impl Team {
+    /// `starts` holds each drone's starting place and speed.
+    pub fn new(l: &Loaded, site: Geo, map: Option<Arc<Map>>, ground: Vec3, starts: &[(NodeId, Vec3, f64)]) -> Team {
+        let s = &l.scenario;
+        let c = s.search.clone();
+        let homes: Vec<(f64, f64)> = starts.iter().map(|s| (s.1.x, s.1.y)).collect();
+        let level = heights(l, starts.iter().map(|s| s.1));
+        let grid = Grid::new(c.centre, c.size_m, &homes, level[0], map.as_deref());
+        let world = map.clone().filter(|_| c.know_the_map).map(|m| m as Arc<dyn World>);
+        let squares = Squares::new(c.centre, c.size_m, c.grid_m, map.as_deref());
+        let guess = Guess::new(squares, Loss::new(&s.network), world, c.reading_error_db.hypot(c.reading_bias_db), c.model_error_db);
+        let (nodes, k, m) = (s.vehicle_count() + 1, grid.at.len(), guess.squares.at.len());
+        let (risk, quiet) = match c.method {
+            SearchMethod::Cautious => (0.1, Some(4.0)),
+            SearchMethod::Bold => (1.0, Some(15.0)),
+            _ => (1.0, None),
+        };
+        let quiet = quiet.map(|q| if c.retreat_after_s >= 0.0 { c.retreat_after_s } else { q });
+        let mut pilots: Vec<Pilot> = starts
+            .iter()
+            .zip(&level)
+            .map(|((id, home, speed), z)| Pilot {
+                id: *id,
+                home: *home,
+                z: *z,
+                speed: *speed,
+                w: mav::Writer::new(*id as u8, 191),
+                rng: Rng::new(s.seed, 500 + *id as u64),
+                me: None,
+                mode: 0,
+                phase: Phase::Climb,
+                path: vec![],
+                goal: (home.x, home.y),
+                lanes: vec![],
+                next: 0,
+                next_plan: 0,
+                contact: 0,
+                off: false,
+                wait_since: None,
+                back_since: None,
+                bad: vec![],
+                sure_since: None,
+                sum: (Vec3::ZERO, 0.0, 0),
+                first: None,
+                reading: RADIO_NOISE,
+            })
+            .collect();
+        if c.method == SearchMethod::Sweep {
+            share_lanes(&mut pilots, &grid, &c);
+        }
+        Team {
+            max_risk: if c.max_risk >= 0.0 { c.max_risk } else { risk },
+            retreat: quiet.map(from_secs),
+            stores: (0..nodes).map(|_| Store::new(nodes, &guess)).collect(),
+            mates: vec![BTreeMap::new(); nodes],
+            next_talk: (0..nodes as u64).map(|i| TALK * i / nodes as u64).collect(),
+            from_square: vec![f32::NAN; m * k],
+            square_to_ground: vec![f32::NAN; m],
+            between: vec![f32::NAN; k * k],
+            to_ground: vec![f32::NAN; k],
+            tx_dbm: s.network.tx_power_dbm,
+            c,
+            site,
+            map,
+            grid,
+            guess,
+            pilots,
+            ground,
+            backed_out: 0,
+            progress: vec![],
+            next_estimate: 0,
+            started: from_secs(s.ground.start_at_s),
+            top: level.last().copied().unwrap_or(0.0),
+        }
+    }
+
+    fn pilot(&mut self, id: NodeId) -> Option<&mut Pilot> {
+        self.pilots.iter_mut().find(|p| p.id == id)
+    }
+
+    /// A message from a drone's own autopilot.
+    pub fn own(&mut self, id: NodeId, frame: &[u8]) {
+        let site = self.site;
+        let Some(p) = self.pilot(id) else { return };
+        let Some(m) = mav::parse(frame).filter(|m| m.valid) else { return };
+        match m.id {
+            mav::GLOBAL_POSITION_INT => p.me = read(site, frame),
+            mav::HEARTBEAT => p.mode = m.u32(0),
+            _ => {}
+        }
+    }
+
+    /// Something from the ground station reached this drone.
+    pub fn heard_ground(&mut self, at: Time, id: NodeId) {
+        if let Some(p) = self.pilot(id) {
+            p.contact = p.contact.max(at);
+        }
+    }
+
+    /// A new reading of a drone's noise meter. Several are averaged into each report.
+    pub fn measured(&mut self, now: Time, id: NodeId, dbm: f64) {
+        let node = id as usize;
+        let number = self.stores[node].reports[node].len() as u16;
+        let Some(p) = self.pilot(id) else { return };
+        p.reading = dbm;
+        let Some((pos, _)) = p.me.filter(|_| !matches!(p.phase, Phase::Climb | Phase::Down)) else { return };
+        let first = *p.first.get_or_insert((pos, now));
+        p.sum = (p.sum.0 + pos, p.sum.1 + dbm, p.sum.2 + 1);
+        if (pos - first.0).norm() >= REPORT_M || secs(now - first.1) >= REPORT_S {
+            let k = 1.0 / p.sum.2 as f64;
+            let r = Report { node: id, number, pos: p.sum.0 * k, dbm: p.sum.1 * k }.rounded();
+            p.sum = (Vec3::ZERO, 0.0, 0);
+            p.first = None;
+            self.stores[node].add(r, &mut self.guess);
+        }
+    }
+
+    /// Messages to broadcast now. Each says where the sender is and which reports it has, and passes
+    /// on some that its neighbours lack, so readings travel even through drones that meet only once.
+    pub fn talk(&mut self, now: Time, mut airborne: impl FnMut(NodeId) -> bool) -> Vec<(NodeId, Vec<u8>)> {
+        let mut out = vec![];
+        for node in 0..self.stores.len() {
+            if now < self.next_talk[node] {
+                continue;
+            }
+            self.next_talk[node] += TALK;
+            let id = node as NodeId;
+            let (pos, goal, quiet, home) = if id == GROUND {
+                (self.ground, (self.ground.x, self.ground.y), 0.0, false)
+            } else {
+                let Some(p) = self.pilots.iter().find(|p| p.id == id).filter(|_| airborne(id)) else { continue };
+                let Some((pos, _)) = p.me else { continue };
+                (pos, p.goal, secs(now.saturating_sub(p.contact)), matches!(p.phase, Phase::Home | Phase::Down))
+            };
+            let mine = &self.stores[node];
+            let near: Vec<&Mate> = self.mates[node].values().filter(|m| m.at + STALE > now).collect();
+            let mut b = vec![quiet.min(127.0) as u8 | if home { 128 } else { 0 }];
+            for v in [pos.x, pos.y, pos.z, goal.0, goal.1] {
+                b.extend((v.round() as i16).to_le_bytes());
+            }
+            for r in &mine.reports {
+                b.extend((r.len() as u16).to_le_bytes());
+            }
+            // Oldest missing first, one from each drone in turn.
+            let mut from: Vec<usize> = (0..mine.reports.len()).map(|d| near.iter().filter_map(|m| m.has.get(d)).map(|h| *h as usize).min().unwrap_or(usize::MAX)).collect();
+            let mut left = REPORTS_IN_PACKET;
+            while left > 0 {
+                let before = left;
+                for (d, f) in from.iter_mut().enumerate() {
+                    if let Some(r) = mine.reports[d].get(*f).filter(|_| left > 0) {
+                        r.put(&mut b);
+                        *f += 1;
+                        left -= 1;
+                    }
+                }
+                if left == before {
+                    break;
+                }
+            }
+            out.push((id, b));
+        }
+        out
+    }
+
+    pub fn hear(&mut self, at: Time, to: NodeId, from: NodeId, b: &[u8]) {
+        let nodes = self.stores.len();
+        let head = 11 + 2 * nodes;
+        if b.len() < head {
+            return;
+        }
+        let i = |k: usize| i16::from_le_bytes([b[k], b[k + 1]]) as f64;
+        let mate = Mate {
+            at,
+            pos: v3(i(1), i(3), i(5)),
+            goal: (i(7), i(9)),
+            quiet_s: (b[0] & 127) as f64,
+            going_home: b[0] & 128 != 0,
+            has: (0..nodes).map(|d| u16::from_le_bytes([b[11 + 2 * d], b[12 + 2 * d]])).collect(),
+        };
+        self.mates[to as usize].insert(from, mate);
+        for r in b[head..].chunks(Report::BYTES).filter_map(Report::get) {
+            self.stores[to as usize].add(r, &mut self.guess);
+        }
+    }
+
+    /// Commands for each drone's autopilot, and what is worth recording.
+    pub fn tick(&mut self, now: Time, mut out: impl FnMut(NodeId, Vec<u8>), events: &mut Vec<Event>) {
+        if now >= self.next_estimate {
+            self.next_estimate = now + 2 * SECOND;
+            let e = self.stores[0].estimate(&self.guess);
+            self.progress.push((secs(now), e, self.stores[0].count()));
+        }
+        for k in 0..self.pilots.len() {
+            if now >= self.pilots[k].next {
+                self.pilots[k].next = now + TICK;
+                for f in self.fly(now, k, events) {
+                    out(self.pilots[k].id, f);
+                }
+            }
+        }
+    }
+
+    fn fly(&mut self, now: Time, k: usize, events: &mut Vec<Event>) -> Vec<Vec<u8>> {
+        let p = &mut self.pilots[k];
+        let Some((pos, _)) = p.me else { return vec![] };
+        let to_mode = |p: &mut Pilot, m: u32| vec![p.w.command(p.id as u8, mav::CMD_SET_MODE, 0, [1.0, m as f32, 0.0, 0.0, 0.0, 0.0, 0.0])];
+        match p.phase {
+            Phase::Down => return if p.mode == mav::MODE_GUIDED { to_mode(p, mav::MODE_LAND) } else { vec![] },
+            Phase::Climb => {
+                if p.mode != mav::MODE_AUTO || pos.z > p.z + 2.0 {
+                    return vec![];
+                }
+                p.phase = Phase::Search;
+                p.contact = p.contact.max(now);
+                return to_mode(p, mav::MODE_GUIDED);
+            }
+            // Its autopilot has decided something else, such as landing after a long silence.
+            _ if p.mode == mav::MODE_LAND || p.mode == mav::MODE_RTL => {
+                events.push(Event(p.id, "search_over", format!("its autopilot took over, {:.0} s after last hearing the ground station", secs(now.saturating_sub(p.contact)))));
+                p.phase = Phase::Down;
+                return vec![];
+            }
+            _ if p.mode != mav::MODE_GUIDED => return to_mode(p, mav::MODE_GUIDED),
+            _ => {}
+        }
+        let here = (pos.x, pos.y);
+        let gap = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
+        let quiet = now.saturating_sub(p.contact);
+        let near: Vec<Mate> = self.mates[p.id as usize].iter().filter(|(i, m)| **i != GROUND && m.at + STALE > now && gap((m.pos.x, m.pos.y), here) < 30.0).map(|(_, m)| m.clone()).collect();
+        // Higher drones climb past first.
+        if !p.off && p.phase == Phase::Search {
+            let climbing = self.mates[p.id as usize].iter().any(|(i, m)| *i > p.id && m.at + STALE > now && m.pos.z > pos.z - 3.0 && gap((m.pos.x, m.pos.y), here) < 60.0);
+            let late = secs(now) > secs(self.started) + 5.0 + (self.grid.z - self.top) / 2.0 + (-self.grid.z) / 1.5;
+            if climbing && !late {
+                let up = self.climb(k, pos);
+                return self.steer(now, k, v3(0.0, 0.0, up));
+            }
+            p.off = true;
+        }
+        match p.phase {
+            Phase::Search if self.retreat.is_some_and(|r| quiet > r) => {
+                p.phase = Phase::Back;
+                p.bad.push(here);
+                p.back_since = None;
+                p.path.clear();
+                self.backed_out += 1;
+                events.push(Event(p.id, "backing_out", format!("heard nothing for {:.0} s, noise {:.0} dBm", secs(quiet), p.reading)));
+            }
+            Phase::Back => {
+                if quiet > 2 * SECOND {
+                    p.back_since = None;
+                } else if now > *p.back_since.get_or_insert(now) + 2 * SECOND {
+                    p.phase = Phase::Search;
+                    p.path.clear();
+                    p.next_plan = now;
+                } else {
+                    // Heard someone: stay put while making sure.
+                    let up = self.climb(k, pos);
+                    return self.steer(now, k, v3(0.0, 0.0, up));
+                }
+                let p = &mut self.pilots[k];
+                if p.phase == Phase::Back && gap(here, (p.home.x, p.home.y)) < 2.5 {
+                    p.phase = Phase::Home;
+                }
+            }
+            _ => {}
+        }
+        if self.pilots[k].phase == Phase::Search {
+            self.time_to_go(now, k, events);
+        }
+        let p = &mut self.pilots[k];
+        // Pass each point, and plan again at the end or every few seconds.
+        while p.path.last().is_some_and(|t| gap(*t, here) < if p.path.len() > 1 { 5.0 } else { 2.0 }) {
+            p.path.pop();
+        }
+        if p.phase == Phase::Home && gap(here, (p.home.x, p.home.y)) < 2.5 {
+            // Not while a lower drone is passing underneath, unless it takes too long.
+            let below = near.iter().any(|m| m.pos.z > pos.z && m.goal != (m.pos.x.round(), m.pos.y.round()) && gap((m.pos.x, m.pos.y), m.goal) > 5.0);
+            let since = *p.wait_since.get_or_insert(now);
+            if !below || now > since + 20 * SECOND {
+                p.phase = Phase::Down;
+                return to_mode(p, mav::MODE_LAND);
+            }
+            let up = self.climb(k, pos);
+            return self.steer(now, k, v3(0.0, 0.0, up));
+        }
+        if p.path.is_empty() || (now >= p.next_plan && self.c.method != SearchMethod::Sweep) {
+            p.next_plan = now + 6 * SECOND;
+            self.plan(now, k);
+        }
+        let p = &self.pilots[k];
+        let go = p.path.last().map_or(Vec3::ZERO, |t| {
+            let d = v3(t.0 - pos.x, t.1 - pos.y, 0.0);
+            let slow = if p.path.len() > 1 { p.speed } else { d.norm() * 0.6 };
+            d * (p.speed.min(slow.max(0.5)) / d.norm().max(1e-6))
+        });
+        let up = self.climb(k, pos);
+        self.steer(now, k, v3(go.x, go.y, up))
+    }
+
+    fn climb(&self, k: usize, pos: Vec3) -> f64 {
+        ((self.pilots[k].z - pos.z) * 0.8).clamp(-2.0, 2.0)
+    }
+
+    fn steer(&mut self, now: Time, k: usize, v: Vec3) -> Vec<Vec<u8>> {
+        let p = &mut self.pilots[k];
+        vec![p.w.velocity(p.id as u8, (now / 1_000_000) as u32, v)]
+    }
+
+    fn time_to_go(&mut self, now: Time, k: usize, events: &mut Vec<Event>) {
+        let p = &mut self.pilots[k];
+        let mut why = None;
+        if now > self.started + from_secs(self.c.time_s) {
+            why = Some("time is up".to_string());
+        } else if self.c.method != SearchMethod::Sweep && now >= p.next_plan {
+            let e = self.stores[p.id as usize].estimate(&self.guess);
+            if e.radius_m > self.c.good_enough_m {
+                p.sure_since = None;
+            } else if now > *p.sure_since.get_or_insert(now) + 10 * SECOND {
+                why = Some(format!("found it, within {:.0} m", e.radius_m));
+            }
+        }
+        if let Some(why) = why {
+            p.phase = Phase::Home;
+            p.path.clear();
+            events.push(Event(p.id, "heading_home", why));
+        }
+    }
+
+    fn loss_from_square(&mut self, s: usize, k: usize) -> f64 {
+        let at = s * self.grid.at.len() + k;
+        if self.from_square[at].is_nan() {
+            let (n, e) = self.grid.at[k];
+            self.from_square[at] = self.guess.to_drone(self.guess.squares.at[s], v3(n, e, self.grid.z)) as f32;
+        }
+        self.from_square[at] as f64
+    }
+
+    /// Chance of losing the link at each crossing, and how much a reading there would teach.
+    fn look_ahead(&mut self, now: Time, k: usize) -> (Vec<f64>, Vec<f64>) {
+        let id = self.pilots[k].id;
+        let mut rng = self.pilots[k].rng.clone();
+        let draws = self.stores[id as usize].draw(DRAWS, &mut rng);
+        self.pilots[k].rng = rng;
+        let n = self.grid.at.len();
+        // Those that could pass on this drone's messages: the ground station, and teammates in touch.
+        // They must be in reach both where they are and where they are going.
+        let mates: Vec<(usize, usize)> =
+            self.mates[id as usize].iter().filter(|(m, x)| **m != GROUND && x.at + STALE > now && x.quiet_s < 4.0 && !x.going_home).map(|(_, x)| (self.grid.nearest(x.pos), self.grid.nearest(v3(x.goal.0, x.goal.1, 0.0)))).collect();
+        let noise: Vec<Vec<f64>> = draws.iter().map(|(s, p)| (0..n).map(|x| add_db(RADIO_NOISE, p - self.loss_from_square(*s, x))).collect()).collect();
+        let at_ground: Vec<f64> = draws
+            .iter()
+            .map(|(s, p)| {
+                if self.square_to_ground[*s].is_nan() {
+                    self.square_to_ground[*s] = self.guess.to_drone(self.guess.squares.at[*s], self.ground) as f32;
+                }
+                add_db(RADIO_NOISE, p - self.square_to_ground[*s] as f64)
+            })
+            .collect();
+        let (mut risk, mut worth) = (vec![0.0; n], vec![0.0; n]);
+        for x in 0..n {
+            let (north, east) = self.grid.at[x];
+            let here = v3(north, east, self.grid.z);
+            if self.to_ground[x].is_nan() {
+                self.to_ground[x] = self.guess.between(here, self.ground) as f32;
+            }
+            let mut ok = vec![false; draws.len()];
+            let reach = |loss: f64, d: usize, other: f64| {
+                let signal = self.tx_dbm - loss;
+                signal > WEAKEST_DBM && signal - noise[d][x].max(other) > MARGIN_DB
+            };
+            for (d, ok) in ok.iter_mut().enumerate() {
+                *ok = reach(self.to_ground[x] as f64, d, at_ground[d]);
+            }
+            for &(m, g) in &mates {
+                for m in [m, g] {
+                    if self.between[x * n + m].is_nan() {
+                        let (mn, me) = self.grid.at[m];
+                        let db = self.guess.between(here, v3(mn, me, self.grid.z)) as f32;
+                        self.between[x * n + m] = db;
+                        self.between[m * n + x] = db;
+                    }
+                }
+                for (d, ok) in ok.iter_mut().enumerate() {
+                    *ok |= [m, g].iter().all(|m| reach(self.between[x * n + m] as f64, d, noise[d][*m]));
+                }
+            }
+            risk[x] = ok.iter().filter(|o| !**o).count() as f64 / draws.len() as f64;
+            if self.pilots[k].bad.iter().any(|b| (b.0 - north).hypot(b.1 - east) < BAD_SPOT_M) {
+                risk[x] = 1.0;
+            }
+            // Where the possible jammers disagree most about the noise, a reading separates them best.
+            let mean = noise.iter().map(|v| v[x]).sum::<f64>() / draws.len() as f64;
+            let spread = noise.iter().map(|v| (v[x] - mean).powi(2)).sum::<f64>() / draws.len() as f64;
+            worth[x] = self.stores[id as usize].news(here) * (0.5 * (1.0 + spread / (self.c.model_error_db.powi(2) + self.c.reading_error_db.powi(2))).ln() + 0.01);
+        }
+        (risk, worth)
+    }
+
+    fn plan(&mut self, now: Time, k: usize) {
+        let map = self.map.clone();
+        let map = map.as_deref();
+        let Some((pos, _)) = self.pilots[k].me else { return };
+        let n = self.grid.at.len();
+        let home = self.grid.nearest(self.pilots[k].home);
+        let phase = self.pilots[k].phase;
+        if phase == Phase::Back {
+            // The quickest way, since its autopilot will land if the silence lasts.
+            let (metres, before) = self.grid.from(map, pos, &vec![0.0; n]);
+            if metres[home].is_finite() { self.go(k, &before, home) } else { self.straight_home(k) }
+            return;
+        }
+        if self.c.method == SearchMethod::Sweep {
+            let next = if phase == Phase::Home { Some(home) } else { self.pilots[k].lanes.pop() };
+            let Some(next) = next else {
+                self.pilots[k].phase = Phase::Home;
+                return;
+            };
+            let (metres, before) = self.grid.from(map, pos, &vec![0.0; n]);
+            if metres[next].is_finite() {
+                self.go(k, &before, next);
+            } else if phase == Phase::Home {
+                self.straight_home(k);
+            }
+            return;
+        }
+        let (risk, worth) = self.look_ahead(now, k);
+        // Risky places are worth a detour. Beyond that a careful drone will not choose them.
+        let extra: Vec<f64> = risk.iter().map(|r| if self.max_risk < 1.0 { 6.0 * (r - self.max_risk).max(0.0) } else { 0.0 }).collect();
+        let (metres, before) = self.grid.from(map, pos, &extra);
+        if phase == Phase::Home {
+            if metres[home].is_finite() { self.go(k, &before, home) } else { self.straight_home(k) }
+            return;
+        }
+        let p = &self.pilots[k];
+        let others: Vec<(f64, f64)> = self.mates[p.id as usize].iter().filter(|(m, x)| **m != GROUND && x.at + STALE > now && !x.going_home).map(|(_, x)| x.goal).collect();
+        let score = |x: usize| {
+            let at = self.grid.at[x];
+            let taken: f64 = others.iter().map(|g| 1.0 - (-((g.0 - at.0).powi(2) + (g.1 - at.1).powi(2)) / (2.0 * 100f64.powi(2))).exp()).product();
+            // Keep to a choice unless another is clearly better.
+            let kept = if (p.goal.0 - at.0).hypot(p.goal.1 - at.1) < 1.0 { 1.3 } else { 1.0 };
+            worth[x] * (0.1 + 0.9 * taken) * kept / (metres[x] / p.speed + 10.0)
+        };
+        let open = (0..self.grid.inside).filter(|x| metres[*x].is_finite() && metres[*x] > 5.0);
+        let best = open.clone().filter(|x| risk[*x] <= self.max_risk).max_by(|a, b| score(*a).total_cmp(&score(*b)));
+        // With nowhere safe to go, the least risky place nearby is best, or staying put.
+        let best = best.or_else(|| open.min_by(|a, b| (risk[*a] + metres[*a] / 2000.0).total_cmp(&(risk[*b] + metres[*b] / 2000.0))));
+        if let Some(x) = best {
+            self.go(k, &before, x);
+        }
+    }
+
+    fn go(&mut self, k: usize, before: &[usize], to: usize) {
+        self.pilots[k].path = self.grid.path(before, to);
+        self.pilots[k].goal = self.grid.at[to];
+    }
+
+    fn straight_home(&mut self, k: usize) {
+        let p = &mut self.pilots[k];
+        p.path = vec![(p.home.x, p.home.y)];
+    }
+
+    /// The ground station's map, as JSON for the viewer.
+    pub fn drawing(&self) -> String {
+        let Some((_, e, count)) = self.progress.last() else { return "null".into() };
+        let top = e.chance.iter().copied().fold(0.0, f64::max);
+        let mut cells: Vec<usize> = (0..e.chance.len()).filter(|i| e.chance[*i] > top * 0.03).collect();
+        cells.sort_by(|a, b| e.chance[*b].total_cmp(&e.chance[*a]));
+        cells.truncate(400);
+        let list: Vec<String> = cells.iter().map(|i| { let q = self.guess.squares.at[*i]; format!("[{:.0},{:.0},{:.0},{:.2}]", q.x, q.y, -q.z - 2.0, e.chance[*i] / top) }).collect();
+        let noise: Vec<String> = self.pilots.iter().map(|p| format!("{:.0}", p.reading)).collect();
+        format!(
+            "{{\"e\":[{:.0},{:.0},{:.0},{:.0}],\"n\":{count},\"side\":{:.1},\"c\":[{}],\"z\":[{}]}}",
+            e.north, e.east, e.radius_m, e.power_dbm, self.guess.squares.step, list.join(","), noise.join(",")
+        )
+    }
+
+    /// Compares the map with the truth and writes the result files. `ends` tells, for each drone,
+    /// whether it crashed, whether it is on the ground, where, and when it finished.
+    pub fn finish(mut self, out: &Path, jammers: &Jammers, now_s: f64, ends: &[(NodeId, bool, bool, Vec3, f64)]) -> Result<Summary> {
+        let lost: Vec<NodeId> = self
+            .pilots
+            .iter()
+            .filter(|p| {
+                let e = ends.iter().find(|e| e.0 == p.id).expect("every drone has an end");
+                e.1 || !e.2 || (e.3.x - p.home.x).hypot(e.3.y - p.home.y) > 30.0
+            })
+            .map(|p| p.id)
+            .collect();
+        let truth = |n: f64, e: f64| jammers.list.iter().map(|j| (j.pos.x - n).hypot(j.pos.y - e)).fold(f64::INFINITY, f64::min);
+        let ground = self.stores[0].estimate(&self.guess);
+        let at_ground = self.stores[0].count();
+        let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("search_progress.csv"))?);
+        writeln!(f, "time_s,estimate_north_m,estimate_east_m,radius_m,power_dbm,error_m,reports")?;
+        let mut since = None;
+        for (t, e, count) in &self.progress {
+            let error = truth(e.north, e.east);
+            since = if error > 50.0 { None } else { since.or(Some(*t)) };
+            writeln!(f, "{t:.1},{:.1},{:.1},{:.1},{:.1},{error:.1},{count}", e.north, e.east, e.radius_m, e.power_dbm)?;
+        }
+        f.flush()?;
+        // Drones that came home hand over everything they recorded.
+        let brought: Vec<Report> = self.pilots.iter().filter(|p| !lost.contains(&p.id)).flat_map(|p| self.stores[p.id as usize].reports.iter().flatten().copied()).collect();
+        for r in brought {
+            self.stores[0].add(r, &mut self.guess);
+        }
+        let after = self.stores[0].estimate(&self.guess);
+        let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("readings.csv"))?);
+        writeln!(f, "drone,number,north_m,east_m,height_m,noise_dbm")?;
+        for r in self.stores[0].reports.iter().flatten() {
+            writeln!(f, "{},{},{:.0},{:.0},{:.0},{:.1}", r.node, r.number, r.pos.x, r.pos.y, -r.pos.z, r.dbm)?;
+        }
+        f.flush()?;
+
+        // The map of how strong the jamming is, at the lowest drone's height.
+        let nothing = dm_world::Empty;
+        let world: &dyn World = self.map.as_deref().map_or(&nothing, |m| m);
+        let top = v3(after.north, after.east, -self.map.as_ref().map_or(0.0, |m| m.top(after.north, after.east)) - 2.0);
+        let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("jamming_map.csv"))?);
+        writeln!(f, "north_m,east_m,chance,expected_noise_dbm,true_noise_dbm")?;
+        let (mut both, mut either, mut real) = (0, 0, 0);
+        // How far the readings were from what the estimate explains, so that the map shows what was
+        // really measured wherever a drone has been.
+        let odd: Vec<(Vec3, f64)> = self.stores[0].reports.iter().flatten().map(|r| (r.pos, r.dbm - add_db(RADIO_NOISE, after.power_dbm - self.guess.to_drone(top, r.pos)))).collect();
+        let measured = |p: Vec3| {
+            let (mut sum, mut weight) = (0.0, 0.3);
+            for (at, db) in &odd {
+                let w = (-(at.x - p.x).hypot(at.y - p.y).powi(2) / (2.0 * 25f64.powi(2))).exp();
+                sum += w * db;
+                weight += w;
+            }
+            sum / weight
+        };
+        for (q, c) in self.guess.squares.at.iter().zip(&after.chance) {
+            let p = v3(q.x, q.y, self.grid.z);
+            let expected = (add_db(RADIO_NOISE, after.power_dbm - self.guess.to_drone(top, p)) + measured(p)).max(RADIO_NOISE);
+            let is = add_db(RADIO_NOISE, jammers.at(now_s, world, p, v3(0.0, 0.0, -1.0)));
+            let (a, b) = (expected > self.c.jammed_above_dbm, is > self.c.jammed_above_dbm);
+            both += (a && b) as usize;
+            either += (a || b) as usize;
+            real += b as usize;
+            writeln!(f, "{:.0},{:.0},{c:.5},{expected:.1},{is:.1}", q.x, q.y)?;
+        }
+        f.flush()?;
+        let near = jammers.list.iter().min_by(|a, b| (a.pos.x - ground.north).hypot(a.pos.y - ground.east).total_cmp(&(b.pos.x - ground.north).hypot(b.pos.y - ground.east)));
+        let tenth = |x: f64| (x * 10.0).round() / 10.0;
+        let error = truth(ground.north, ground.east);
+        Ok(Summary {
+            method: SearchMethodName(serde_json::to_value(self.c.method)?.as_str().unwrap_or("").into()),
+            error_m: tenth(error.min(1e6)),
+            error_after_landing_m: tenth(truth(after.north, after.east).min(1e6)),
+            radius_m: tenth(ground.radius_m),
+            inside_radius: error <= ground.radius_m,
+            power_error_db: near.map_or(0.0, |j| tenth(ground.power_dbm - j.power_dbm)),
+            jammed_area_match: if either == 0 { 1.0 } else { (both as f64 / either as f64 * 1000.0).round() / 1000.0 },
+            jammed_share: (real as f64 / after.chance.len() as f64 * 1000.0).round() / 1000.0,
+            within_50_m_after_s: since,
+            drones: self.pilots.len(),
+            drones_lost: lost.len(),
+            times_backed_out: self.backed_out,
+            reports_at_ground: at_ground,
+            reports_made: self.pilots.iter().map(|p| self.stores[p.id as usize].reports[p.id as usize].len()).sum(),
+            last_landing_s: tenth(self.pilots.iter().filter(|p| !lost.contains(&p.id)).map(|p| ends.iter().find(|e| e.0 == p.id).unwrap().4).fold(0.0, f64::max)),
+            lost,
+        })
+    }
+}
+
+/// How high each searching drone flies, as "down", lowest first. All are above the highest start.
+pub fn heights(l: &Loaded, starts: impl Iterator<Item = Vec3>) -> Vec<f64> {
+    let starts: Vec<Vec3> = starts.collect();
+    let base = starts.iter().map(|s| s.z).fold(f64::INFINITY, f64::min);
+    let c = &l.scenario.search;
+    (0..starts.len()).map(|i| base - c.height_m - c.height_step_m * i as f64).collect()
+}
+
+/// Splits the area into north to south lanes, side by side for each drone.
+fn share_lanes(pilots: &mut [Pilot], g: &Grid, c: &dm_config::Search) {
+    let half = c.size_m / 2.0;
+    let count = pilots.len();
+    let each = ((c.size_m / PITCH / count as f64).round() as usize).max(1);
+    let lanes = each * count;
+    // Drones that start further west take the lanes further west.
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_by(|a, b| pilots[*a].home.y.total_cmp(&pilots[*b].home.y));
+    for (rank, k) in order.into_iter().enumerate() {
+        let mut stops: Vec<usize> = vec![];
+        for j in 0..each {
+            let east = c.centre[1] - half + c.size_m * ((rank * each + j) as f64 + 0.5) / lanes as f64;
+            let rows = (c.size_m / PITCH) as usize;
+            let mut line: Vec<usize> = (0..=rows).map(|r| g.nearest(v3(c.centre[0] - half + r as f64 * PITCH, east, 0.0))).collect();
+            if j % 2 == 1 {
+                line.reverse();
+            }
+            stops.extend(line);
+        }
+        // Start from the nearer end.
+        let (a, b) = (g.at[stops[0]], g.at[*stops.last().unwrap()]);
+        let from = |p: (f64, f64)| (p.0 - pilots[k].home.x).hypot(p.1 - pilots[k].home.y);
+        if from(a) <= from(b) {
+            stops.reverse();
+        }
+        stops.dedup();
+        pilots[k].lanes = stops;
+    }
+}
