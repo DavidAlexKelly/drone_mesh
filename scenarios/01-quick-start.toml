@@ -1,0 +1,20 @@
+# The smallest useful run: three simple drones and the built-in network.
+# Needs neither ArduPilot nor ns-3, so use it to check that everything compiled.
+schema = 1
+name = "quick-start"
+seed = 1
+duration_s = 200
+
+[[vehicles]]
+kind = "path"
+count = 3
+speed_ms = 10
+route = [[100, 0, 30], [100, 100, 30], [0, 100, 30]]
+
+[network]
+backend = "simple"
+
+[network.simple]
+delay_ms = 20
+jitter_ms = 5
+loss = 0.05

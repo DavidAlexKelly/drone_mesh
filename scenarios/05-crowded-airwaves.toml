@@ -1,0 +1,21 @@
+# Three drones share a busy Wi-Fi channel with other transmitters.
+# Compare:  dronemesh sweep scenarios/05-crowded-airwaves.toml --vary network.interferers.count=0,5,10,20
+schema = 1
+name = "crowded-airwaves"
+seed = 1
+duration_s = 150
+
+[[vehicles]]
+kind = "arducopter"
+count = 3
+formation = { type = "line", spacing_m = 10, direction_deg = 90 }
+route = [[80, 0, 25], [80, 60, 25], [20, 60, 25]]
+
+[network]
+backend = "ns3"
+loss_exponent = 2.5
+
+[network.interferers]
+count = 10
+rate_kbps = 400
+radius_m = 120

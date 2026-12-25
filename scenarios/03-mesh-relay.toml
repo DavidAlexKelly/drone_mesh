@@ -1,0 +1,51 @@
+# Five drones form a chain. Drone 5 is too far from the ground station, so others relay for it.
+# At 130 s drone 3's radio fails, and traffic has to find another way round.
+schema = 1
+name = "mesh-relay"
+seed = 1
+duration_s = 200
+stop_when_landed = false
+
+[network]
+backend = "ns3"
+loss_exponent = 2.8     # shortens the reliable range to about 80 m, so this fits in a small area
+
+[[events]]
+at_s = 130
+action = "radio_off"
+node = 3
+
+[[vehicles]]
+kind = "arducopter"
+formation = { type = "list", positions = [[5, -30]] }
+route_from = "site"
+route = [[70, -20, 30, 200]]
+gcs_failsafe = "off"    # stay in place, so the effect on the network is easy to see
+
+[[vehicles]]
+kind = "arducopter"
+formation = { type = "list", positions = [[5, 30]] }
+route_from = "site"
+route = [[70, 20, 30, 200]]
+gcs_failsafe = "off"
+
+[[vehicles]]
+kind = "arducopter"
+formation = { type = "list", positions = [[10, -20]] }
+route_from = "site"
+route = [[140, -20, 30, 200]]
+gcs_failsafe = "off"
+
+[[vehicles]]
+kind = "arducopter"
+formation = { type = "list", positions = [[10, 40]] }
+route_from = "site"
+route = [[140, 20, 30, 200]]
+gcs_failsafe = "off"
+
+[[vehicles]]
+kind = "arducopter"
+formation = { type = "list", positions = [[15, 0]] }
+route_from = "site"
+route = [[210, 0, 30, 200]]
+gcs_failsafe = "off"

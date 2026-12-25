@@ -1,0 +1,10 @@
+[package]
+name = "dm-vehicle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dm-core.workspace = true
+dm-config.workspace = true

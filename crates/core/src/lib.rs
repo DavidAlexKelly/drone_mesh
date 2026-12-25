@@ -1,0 +1,146 @@
+//! Shared types and the four interfaces that keep the simulator's parts swappable:
+//! [`Vehicle`], [`Network`], [`Satellite`] and [`LinkPolicy`].
+pub mod geo;
+pub mod mavlink;
+pub mod math;
+pub mod rng;
+
+use anyhow::Result;
+use math::{Quat, Vec3};
+
+/// Simulated time in nanoseconds.
+pub type Time = u64;
+pub const SECOND: Time = 1_000_000_000;
+
+pub fn secs(t: Time) -> f64 {
+    t as f64 / SECOND as f64
+}
+pub fn from_secs(s: f64) -> Time {
+    (s * SECOND as f64).round().max(0.0) as Time
+}
+
+/// Node 0 is the ground station. Drones are 1, 2, 3 and so on.
+pub type NodeId = u16;
+pub const GROUND: NodeId = 0;
+
+/// What the radio models need to know about a node. Positions are relative to the site.
+#[derive(Clone, Copy, Debug)]
+pub struct NodeState {
+    pub id: NodeId,
+    pub pos: Vec3,
+    pub vel: Vec3,
+    /// Direction the antenna points, as a unit vector (North, East, Down).
+    pub antenna: Vec3,
+    pub radio_on: bool,
+    pub satellite_on: bool,
+}
+
+/// A packet as the radio models see it. The payload stays with the coordinator.
+#[derive(Clone, Copy, Debug)]
+pub struct PacketMeta {
+    pub id: u64,
+    pub src: NodeId,
+    pub dst: NodeId,
+    pub bytes: u16,
+    pub sent: Time,
+}
+
+#[derive(Clone, Debug)]
+pub struct Delivery {
+    pub id: u64,
+    pub at: Time,
+    /// Nodes that relayed the packet, in order. Empty for a direct link.
+    pub relays: Vec<NodeId>,
+}
+
+/// Carries packets between nodes over the local radio network.
+pub trait Network: Send {
+    fn name(&self) -> &str;
+    /// Hand over new packets, move the nodes, run to `until` and return what arrived.
+    /// A packet that never appears in a result was lost.
+    fn advance(&mut self, until: Time, nodes: &[NodeState], send: &[PacketMeta]) -> Result<Vec<Delivery>>;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SatelliteView {
+    pub name: String,
+    pub elevation_deg: f64,
+    /// One-way time to the ground station.
+    pub delay_ms: f64,
+}
+
+/// Carries packets between a drone and the ground station by satellite.
+pub trait Satellite: Send {
+    fn name(&self) -> &str;
+    fn advance(&mut self, until: Time, nodes: &[NodeState], send: &[PacketMeta]) -> Result<Vec<Delivery>>;
+    /// The satellite now serving a drone, if any.
+    fn view(&self, node: NodeId) -> Option<SatelliteView>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Route {
+    Mesh,
+    Satellite,
+    /// Send a copy each way; the receiver keeps the first.
+    Both,
+}
+
+impl Route {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Route::Mesh => "mesh",
+            Route::Satellite => "satellite",
+            Route::Both => "both",
+        }
+    }
+}
+
+/// What one end of a link can actually know. Policies never see the true state of the world.
+#[derive(Clone, Copy, Debug)]
+pub struct LinkObservation {
+    pub now: Time,
+    pub current: Route,
+    /// When something last arrived over the mesh from the other end.
+    pub mesh_last_heard: Time,
+    /// Start of the current unbroken run of mesh arrivals.
+    pub mesh_steady_since: Time,
+    pub satellite_available: bool,
+}
+
+/// Chooses how one end of a link sends its traffic. Each end has its own copy.
+pub trait LinkPolicy: Send {
+    fn name(&self) -> &str;
+    fn choose(&mut self, seen: &LinkObservation) -> Route;
+}
+
+/// The true state of a vehicle, for logs and radio models.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VehicleState {
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub attitude: Quat,
+    pub battery_v: f64,
+    pub battery_used_ah: f64,
+    pub armed: bool,
+    /// ArduPilot flight mode number.
+    pub mode: u32,
+}
+
+/// Something that moves and talks MAVLink.
+///
+/// Each step has two halves so that many vehicles can compute at the same time:
+/// the coordinator calls `begin_step` on all of them, then `end_step` on all of them.
+pub trait Vehicle: Send {
+    fn id(&self) -> NodeId;
+    fn begin_step(&mut self, dt_us: u32, wind: Vec3) -> Result<()>;
+    fn end_step(&mut self) -> Result<()>;
+    /// MAVLink bytes that arrived for this vehicle.
+    fn deliver(&mut self, bytes: &[u8]) -> Result<()>;
+    /// MAVLink frames produced since the last call.
+    fn take_outgoing(&mut self, out: &mut Vec<Vec<u8>>);
+    fn state(&self) -> VehicleState;
+    /// False when the vehicle already knows its route and needs no mission upload.
+    fn wants_mission(&self) -> bool {
+        true
+    }
+}

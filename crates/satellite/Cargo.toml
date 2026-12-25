@@ -1,0 +1,12 @@
+[package]
+name = "dm-satellite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+sgp4.workspace = true
+dm-core.workspace = true
+dm-config.workspace = true

@@ -1,0 +1,15 @@
+# Twenty-five simple drones on the full ns-3 mesh. No flight control, so this stays quick.
+schema = 1
+name = "large-swarm"
+seed = 1
+duration_s = 60
+
+[[vehicles]]
+kind = "path"
+count = 25
+formation = { type = "grid", spacing_m = 60, columns = 5 }
+route = [[100, 0, 30], [100, 100, 30]]
+
+[network]
+backend = "ns3"
+loss_exponent = 2.5

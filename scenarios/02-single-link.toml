@@ -1,0 +1,15 @@
+# One real ArduPilot drone on a deliberately slow link.
+schema = 1
+name = "single-link"
+seed = 1
+duration_s = 180
+
+[[vehicles]]
+kind = "arducopter"
+route = [[60, 0, 20], [60, 60, 20], [0, 60, 20]]
+
+[network]
+backend = "simple"
+
+[network.simple]
+delay_ms = 200
