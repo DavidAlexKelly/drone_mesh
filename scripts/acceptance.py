@@ -517,6 +517,11 @@ def logger_and_comparison():
     import threading
     from datetime import datetime, timezone
 
+    if not sys.platform.startswith("linux"):
+        # The logger runs on a drone's Linux computer. The comparison tool runs anywhere.
+        subprocess.run([sys.executable, ROOT / "analysis/field_test.py", "--self-test"], check=True, stdout=subprocess.DEVNULL, cwd=ROOT)
+        return "comparison tool only: the logger needs Linux, so it was not tested here"
+
     logs = TMP / "field"
     logs.mkdir()
     iw = logs / "iw"  # stands in for the real program, which needs a radio
