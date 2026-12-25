@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 
@@ -16,6 +16,7 @@ toml = "1"
 clap = { version = "4", features = ["derive"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 sgp4 = "2.4"
+tiff = "0.11"
 dm-core = { path = "crates/core" }
 dm-config = { path = "crates/config" }
 dm-vehicle = { path = "crates/vehicle" }
@@ -23,6 +24,7 @@ dm-network = { path = "crates/network" }
 dm-satellite = { path = "crates/satellite" }
 dm-policy = { path = "crates/policy" }
 dm-record = { path = "crates/record" }
+dm-world = { path = "crates/world" }
 dm-engine = { path = "crates/engine" }
 
 [profile.release]

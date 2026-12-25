@@ -1,0 +1,30 @@
+# A drone crosses a ridge that blocks the mesh, and carries on by Starlink-like satellite.
+# The map is invented. Use your own with  --set world.terrain=../maps/<file>.tif
+schema = 1
+name = "over-the-ridge"
+seed = 1
+duration_s = 400
+
+[ground]
+position = [-80, 0]     # not right under the drone, where rod antennas are weakest
+
+[[vehicles]]
+kind = "arducopter"
+speed_ms = 10
+route = [[0, 0, 90], [650, 0, 90], [650, 80, 40, 30], [650, 80, 90], [60, 40, 90]]
+
+[world]
+terrain = "../maps/example-ridge.asc"
+
+[network]
+backend = "ns3"
+routing = "etx"
+preset = "open_field"
+max_hops = 12
+
+[satellite]
+enabled = true
+system = "starlink"
+
+[link_policy]
+kind = "mesh_first"

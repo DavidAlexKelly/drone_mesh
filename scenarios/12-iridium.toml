@@ -1,0 +1,21 @@
+# One drone in Australia controlled through Iridium, with the operator's gateway in Arizona.
+# Real orbits:  dronemesh orbits fetch iridium
+schema = 1
+name = "iridium"
+seed = 1
+duration_s = 240
+
+[ground]
+telemetry_hz = 2
+
+[[vehicles]]
+kind = "arducopter"
+route = [[150, 0, 40], [150, 150, 40], [0, 150, 40]]
+
+[satellite]
+enabled = true
+system = "iridium"
+gateway = [33.4, -111.9]
+
+[link_policy]
+kind = "satellite_only"

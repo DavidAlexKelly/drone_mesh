@@ -1,5 +1,8 @@
 /target
 /external
 /runs
+/orbits/*
+!/orbits/.gitkeep
+/measurements/*/
 .DS_Store
 __pycache__/

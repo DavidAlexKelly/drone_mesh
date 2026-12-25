@@ -17,6 +17,11 @@ enum Stage {
     Arm,
     Start,
     Flying,
+    /// Followers only: switching to Follow, following, and being sent home.
+    Join,
+    Following,
+    Recall,
+    Done,
 }
 
 struct Drone {
@@ -32,6 +37,13 @@ struct Drone {
     attempts: u32,
     next_heartbeat: Time,
     next_ping: Time,
+    /// Leader and takeoff height, for followers.
+    leader: Option<(NodeId, f64)>,
+    height_m: f64,
+    last_waypoint: u16,
+    /// Its route is finished and it is on its way home.
+    returning: bool,
+    last_heard: Time,
 }
 
 pub enum Note {
@@ -39,8 +51,16 @@ pub enum Note {
     RoundTrip(NodeId, f64),
 }
 
+/// One drone, as the ground station is told about it.
+pub struct Member {
+    pub id: NodeId,
+    pub mission: Option<Mission>,
+    pub leader: Option<(NodeId, f64)>,
+}
+
 pub struct GroundStation {
     c: Ground,
+    position_hz: f64,
     w: mav::Writer,
     drones: Vec<Drone>,
     qgc: Option<Qgc>,
@@ -52,10 +72,13 @@ struct Qgc {
     split: mav::Splitter,
 }
 
+const LEADER_LOST: Time = 10 * SECOND;
+
 type Out = Vec<(NodeId, Vec<u8>)>;
 
 impl GroundStation {
-    pub fn new(c: &Ground, drones: Vec<(NodeId, Option<Mission>)>) -> Result<GroundStation> {
+    /// `position_hz` is how often drones should report where they are, if above the usual rate.
+    pub fn new(c: &Ground, position_hz: f64, drones: Vec<Member>) -> Result<GroundStation> {
         let qgc = if c.qgroundcontrol {
             let socket = UdpSocket::bind("0.0.0.0:0")?;
             socket.set_nonblocking(true)?;
@@ -68,12 +91,18 @@ impl GroundStation {
         let ping = from_secs(c.ping_every_s);
         Ok(GroundStation {
             c: c.clone(),
+            position_hz,
             w: mav::Writer::new(mav::GCS_SYSTEM, 190),
             drones: drones
                 .into_iter()
                 .enumerate()
-                .map(|(i, (id, mission))| Drone {
+                .map(|(i, Member { id, mission, leader })| Drone {
                     id,
+                    leader,
+                    height_m: 0.0,
+                    last_waypoint: mission.as_ref().map_or(u16::MAX, |m| m.last_waypoint),
+                    returning: false,
+                    last_heard: 0,
                     stage: if mission.is_some() { Stage::Upload } else { Stage::Checks },
                     mission,
                     heard: false,
@@ -110,6 +139,7 @@ impl GroundStation {
             d.next_heartbeat = beat * i as u64 / n;
             d.next_ping = SECOND + ping * i as u64 / n;
             d.next_try = 0;
+            d.last_heard = 0;
         }
     }
 
@@ -127,6 +157,11 @@ impl GroundStation {
             if !d.streams_asked {
                 d.streams_asked = true;
                 out.push((d.id, self.w.request_streams(id, self.c.telemetry_hz)));
+                if self.position_hz > self.c.telemetry_hz as f64 && d.mission.is_some() {
+                    let every_us = (1e6 / self.position_hz) as f32;
+                    let p = [mav::GLOBAL_POSITION_INT as f32, every_us, 0.0, 0.0, 0.0, 0.0, 0.0];
+                    out.push((d.id, self.w.command(id, mav::CMD_MESSAGE_INTERVAL, 0, p)));
+                }
             }
             if d.stage == Stage::Upload && now >= d.next_try {
                 d.next_try = now + 3 * SECOND;
@@ -137,7 +172,22 @@ impl GroundStation {
 
     /// Everything the ground station sends over the radio.
     pub fn tick(&mut self, now: Time, out: &mut Out) {
+        // A leader that has gone quiet cannot be followed, so its followers come home too.
+        let gone = |d: &Drone| d.returning || now > d.last_heard + LEADER_LOST;
+        let returning: Vec<NodeId> = self.drones.iter().filter(|d| gone(d)).map(|d| d.id).collect();
         for d in &mut self.drones {
+            if let Some((leader, height)) = d.leader {
+                let next = match d.stage {
+                    Stage::Flying | Stage::Join | Stage::Following if returning.contains(&leader) => Some(Stage::Recall),
+                    Stage::Flying if d.height_m > 0.9 * height => Some(Stage::Join),
+                    _ => None,
+                };
+                if let Some(s) = next {
+                    d.stage = s;
+                    d.attempts = 0;
+                    d.next_try = now;
+                }
+            }
             let id = d.id as u8;
             if now >= d.next_heartbeat {
                 d.next_heartbeat += from_secs(1.0 / self.c.heartbeat_hz);
@@ -155,8 +205,11 @@ impl GroundStation {
             }
             if now >= d.next_try {
                 let n = d.attempts.min(255) as u8;
+                let mode = |m: u32| [1.0, m as f32, 0.0, 0.0, 0.0, 0.0, 0.0];
                 let command = match d.stage {
-                    Stage::SetMode => self.w.command(id, mav::CMD_SET_MODE, n, [1.0, mav::MODE_AUTO as f32, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                    Stage::SetMode => self.w.command(id, mav::CMD_SET_MODE, n, mode(mav::MODE_AUTO)),
+                    Stage::Join => self.w.command(id, mav::CMD_SET_MODE, n, mode(mav::MODE_FOLLOW)),
+                    Stage::Recall => self.w.command(id, mav::CMD_SET_MODE, n, mode(mav::MODE_RTL)),
                     Stage::Arm => self.w.command(id, mav::CMD_ARM, n, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
                     Stage::Start => self.w.command(id, mav::CMD_MISSION_START, n, [0.0; 7]),
                     _ => continue,
@@ -174,6 +227,7 @@ impl GroundStation {
         let Some(m) = mav::parse(frame).filter(|m| m.valid) else { return };
         let Some(d) = self.drones.iter_mut().find(|d| d.id == from) else { return };
         d.heard = true;
+        d.last_heard = now;
         match (m.id, d.stage) {
             (mav::MISSION_REQUEST | mav::MISSION_REQUEST_INT, Stage::Upload) => {
                 let seq = m.u16(0);
@@ -202,7 +256,7 @@ impl GroundStation {
             }
             (mav::COMMAND_ACK, stage) => {
                 let want = match stage {
-                    Stage::SetMode => mav::CMD_SET_MODE,
+                    Stage::SetMode | Stage::Join | Stage::Recall => mav::CMD_SET_MODE,
                     Stage::Arm => mav::CMD_ARM,
                     Stage::Start => mav::CMD_MISSION_START,
                     _ => return,
@@ -219,11 +273,16 @@ impl GroundStation {
                 d.stage = match stage {
                     Stage::SetMode => Stage::Arm,
                     Stage::Arm => Stage::Start,
+                    Stage::Join => Stage::Following,
+                    Stage::Recall => Stage::Done,
                     _ => Stage::Flying,
                 };
                 d.attempts = 0;
                 d.next_try = now;
             }
+            // Repeated in telemetry, so a lost packet does not matter.
+            (mav::MISSION_CURRENT, _) => d.returning |= m.u16(0) > d.last_waypoint,
+            (mav::GLOBAL_POSITION_INT, _) => d.height_m = m.u32(16) as i32 as f64 / 1000.0,
             // An answer carries the drone's own time; a question carries zero.
             (mav::TIMESYNC, _) if m.i64(0) != 0 => {
                 let ms = (now as i64 + 1 - m.i64(8)) as f64 / 1e6;
@@ -243,7 +302,7 @@ impl GroundStation {
     }
 
     /// Commands typed into QGroundControl, to be sent over the simulated radio.
-    pub fn from_qgroundcontrol(&mut self, out: &mut Out) -> Result<()> {
+    pub fn read_qgroundcontrol(&mut self, out: &mut Out) -> Result<()> {
         let Some(q) = &mut self.qgc else { return Ok(()) };
         let mut buf = [0u8; 2048];
         let mut frames = vec![];

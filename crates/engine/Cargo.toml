@@ -14,3 +14,4 @@ dm-network.workspace = true
 dm-satellite.workspace = true
 dm-policy.workspace = true
 dm-record.workspace = true
+dm-world.workspace = true

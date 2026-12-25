@@ -4,7 +4,7 @@
 //! we answer with sensor readings, so the simulation can pause or run at any speed.
 use crate::physics::Quad;
 use anyhow::{bail, Context, Result};
-use dm_config::{Airframe, GcsFailsafe, Paths};
+use dm_config::{Airframe, Follow, GcsFailsafe, Paths};
 use dm_core::geo::Geo;
 use dm_core::math::Vec3;
 use dm_core::{mavlink, NodeId, Vehicle, VehicleState};
@@ -30,6 +30,7 @@ pub struct Launch<'a> {
     pub airframe: Airframe,
     pub params: &'a BTreeMap<String, f64>,
     pub failsafe: GcsFailsafe,
+    pub follow: Option<Follow>,
     pub physics_hz: u32,
     pub seed: u64,
     /// Private folder for this drone's files.
@@ -163,8 +164,8 @@ impl Vehicle for ArduCopter {
         self.id
     }
 
-    fn begin_step(&mut self, dt_us: u32, wind: Vec3) -> Result<()> {
-        self.quad.step(&self.pwm, wind, dt_us as f64 * 1e-6);
+    fn begin_step(&mut self, dt_us: u32, wind: Vec3, ground: f64) -> Result<()> {
+        self.quad.step(&self.pwm, wind, -ground - self.offset.z, dt_us as f64 * 1e-6);
         self.time_us += dt_us as u64;
         let q = &self.quad;
         // ArduPilot rounds each time difference down to a whole microsecond. Without this
@@ -248,6 +249,10 @@ impl Vehicle for ArduCopter {
             mode: self.mode,
         }
     }
+
+    fn crash(&mut self) {
+        self.quad.crashed = true;
+    }
 }
 
 impl Drop for ArduCopter {
@@ -292,6 +297,22 @@ fn parameters(l: &Launch) -> String {
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
     .collect();
+    if let Some(f) = &l.follow {
+        let (s, c) = f.bearing_deg.to_radians().sin_cos();
+        let set = [
+            ("FOLL_ENABLE", 1.0),
+            ("FOLL_SYSID", f.leader as f64),
+            ("FOLL_DIST_MAX", 0.0), // no limit
+            ("FOLL_OFS_TYPE", 0.0), // north, east, down
+            ("FOLL_OFS_X", f.distance_m * c),
+            ("FOLL_OFS_Y", f.distance_m * s),
+            ("FOLL_OFS_Z", -f.above_m),
+            // Compare heights above sea level, because the two may have taken off from
+            // different heights.
+            ("FOLL_ALT_TYPE", 0.0),
+        ];
+        p.extend(set.map(|(k, v)| (k.to_string(), v)));
+    }
     p.extend(l.params.iter().map(|(k, v)| (k.clone(), *v)));
     p.iter().map(|(k, v)| format!("{k} {v}\n")).collect()
 }

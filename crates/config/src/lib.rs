@@ -1,6 +1,7 @@
 //! Scenario files: loading, command-line overrides and checks.
 mod model;
 mod paths;
+mod presets;
 pub use model::*;
 pub use paths::Paths;
 
@@ -41,6 +42,8 @@ pub fn load(path: &Path, overrides: &[String]) -> Result<Loaded> {
     for v in &loaded.scenario.vehicles {
         missing.extend(v.mission.iter().map(|m| loaded.file(m)).filter(|p| !p.is_file()));
     }
+    let w = &loaded.scenario.world;
+    missing.extend([&w.terrain, &w.buildings].into_iter().flatten().map(|m| loaded.file(m)).filter(|p| !p.is_file()));
     missing.extend(loaded.scenario.satellite.orbits.iter().map(|m| loaded.file(m)).filter(|p| !p.is_file()));
     if !missing.is_empty() {
         bail!("files named in the scenario do not exist: {missing:?}");
@@ -53,6 +56,7 @@ pub fn parse(text: &str, overrides: &[String]) -> Result<Scenario> {
     for o in overrides {
         apply_override(&mut table, o)?;
     }
+    presets::apply(&mut table)?;
     let s: Scenario = serde_path_to_error::deserialize(toml::Value::Table(table)).map_err(|e| {
         let path = e.path().to_string();
         let msg = e.into_inner().message().to_string();
@@ -144,6 +148,21 @@ mod tests {
         let s = parse(MIN, &[]).unwrap();
         let again = parse(&toml::to_string_pretty(&s).unwrap(), &[]).unwrap();
         assert_eq!(format!("{s:?}"), format!("{again:?}"));
+    }
+    #[test]
+    fn presets_fill_gaps_only() {
+        let o = ["satellite.system=iridium", "satellite.min_elevation_deg=12"].map(String::from);
+        let s = parse(MIN, &o).unwrap().satellite;
+        assert!(s.cross_links && s.min_elevation_deg == 12.0 && s.constellation.planes == 6);
+        let s = parse(MIN, &["network.preset=open_field".into()]).unwrap().network;
+        assert_eq!(s.loss_exponent, 2.118);
+        let e = parse(MIN, &["network.preset=moon".into()]).unwrap_err().to_string();
+        assert!(e.contains("open_field"), "{e}");
+    }
+    #[test]
+    fn following_is_checked() {
+        let e = parse(MIN, &["drone_messages.follow=[{drone=1,leader=5}]".into()]).unwrap_err().to_string();
+        assert!(e.contains("two different drones") && e.contains("position_hz"), "{e}");
     }
     #[test]
     fn formations() {

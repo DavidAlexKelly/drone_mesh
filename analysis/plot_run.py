@@ -32,11 +32,15 @@ for r in rows("trajectory"):
     track[r["drone"]].append((float(r["time_s"]), float(r["north_m"]), float(r["east_m"]), float(r["height_m"])))
 
 a = ax[0, 0]
+if (run / "buildings.json").exists():
+    for b in json.loads((run / "buildings.json").read_text()):
+        a.fill([p[1] for p in b], [p[0] for p in b], color="#c9c7c0", lw=0, zorder=0)
+followers = {str(f["drone"]) for f in summary.get("following", [])}
 for d, pts in track.items():
     marks = [(0.0, "mesh")] + changes[d] + [(1e12, "")]
     for (t0, link), (t1, _) in zip(marks, marks[1:]):
         part = [p for p in pts if t0 - 0.11 <= p[0] <= t1]
-        a.plot([p[2] for p in part], [p[1] for p in part], color=COLOURS.get(link, "#4a3aa7"), lw=1.6)
+        a.plot([p[2] for p in part], [p[1] for p in part], color=COLOURS.get(link, "#4a3aa7"), lw=1.6, ls="--" if d in followers else "-")
     far = max(pts, key=lambda p: abs(p[1]) + abs(p[2]))
     a.annotate(f"drone {d}", (far[2], far[1]), textcoords="offset points", xytext=(5, 4), fontsize=9)
 gn, ge = summary["ground_position"]
@@ -53,7 +57,7 @@ if len(track) <= 8:
     a.legend(frameon=False, fontsize=8)
 
 if (run / "packets.csv").exists():
-    packets = [p for p in rows("packets") if p["result"] != "unfinished"]
+    packets = [p for p in rows("packets") if p["result"] in ("delivered", "lost")]
     for link, colour in COLOURS.items():
         mine = [p for p in packets if p["link"] == link]
         if not mine:
@@ -72,6 +76,9 @@ ax[1, 1].set(title="Packets delivered, in 5 s steps", xlabel="Time (s)", ylabel=
 for a in ax[1]:
     if a.get_legend_handles_labels()[0]:
         a.legend(frameon=False)
+
+if followers:
+    ax[0, 0].text(0.01, 0.01, "Dashed: following another drone", transform=ax[0, 0].transAxes, fontsize=8, color="#6b6a65")
 
 out = run / "plot.png"
 fig.savefig(out, dpi=130)

@@ -153,6 +153,207 @@ def mesh_repeats():
     return "identical packet logs"
 
 
+def mean_error(r):
+    return r.summary["following"][0]["error_m_mean"]
+
+
+@test
+def losses_are_explained():
+    """At least 95% of lost packets have a known cause"""
+    why = run("06-large-swarm.toml", "why", 'network.routing="olsr"').summary["links"]["mesh"]["lost_because"]
+    known = 1 - why.get("unknown", 0) / sum(why.values())
+    assert known >= 0.95, f"only {known:.1%} known"
+    return f"{known:.1%} known: " + ", ".join(f"{n} {k.replace('_', ' ')}" for k, n in sorted(why.items(), key=lambda x: -x[1]))
+
+
+@test
+def following_over_the_mesh():
+    """Drone 2 follows drone 1 using mesh messages alone"""
+    r = run("07-follow-the-leader.toml", "follow")
+    f = r.summary["following"][0]
+    assert r.summary["drones_completed"] == 2 and all(d["landed"] for d in r.summary["drones"]), "not all landed"
+    assert f["error_m_mean"] < 2, f"{f['error_m_mean']} m from its place on average"
+    return f"{f['error_m_mean']:.1f} m from its place on average, {f['error_m_max']:.1f} m at worst"
+
+
+@test
+def following_gets_worse_with_loss():
+    """Losing more messages makes the follower less accurate"""
+    simple = ["network.backend=simple", "network.routing=direct"]
+    e = [mean_error(run("07-follow-the-leader.toml", f"loss{l}", *simple, f"network.simple.loss={l}")) for l in (0, 0.3, 0.5)]
+    assert e[0] < e[1] < e[2], f"errors {e}"
+    return "0%, 30% and 50% lost: " + ", ".join(f"{x:.2f} m" for x in e)
+
+
+@test
+def losing_the_leader_is_safe():
+    """If the leader's radio dies, the follower goes home and lands"""
+    r = run("07-follow-the-leader.toml", "leader", 'events=[{at_s=50,action="radio_off",node=1}]')
+    t = [float(e["time_s"]) for e in r.rows("events") if e["node"] == "2" and "Recall" in e["detail"]]
+    assert t and t[0] < 65, "the follower was not called home"
+    assert all(d["landed"] for d in r.summary["drones"]), "not all landed"
+    return f"called home {t[0] - 50:.0f} s after the cut, both landed"
+
+
+@test
+def formation_of_five():
+    """Four drones hold their places round a leader"""
+    r = run("08-formation.toml", "formation")
+    worst = max(f["error_m_mean"] for f in r.summary["following"])
+    assert len(r.summary["following"]) == 4 and all(d["landed"] for d in r.summary["drones"]), "not all followed and landed"
+    assert worst < 3, f"{worst} m"
+    return f"largest average error {worst:.1f} m"
+
+
+@test
+def drones_talk_by_satellite():
+    """Drones without a radio path message each other by satellite"""
+    p = [x for x in run("13-talk-by-satellite.toml", "talk").rows("packets") if x["kind"] == "direct" and float(x["sent_s"]) > 6 and x["result"] != "unfinished"]
+    for to, link in (("2", "mesh"), ("3", "satellite")):
+        mine = [x for x in p if x["to"] == to]
+        good = [x for x in mine if x["result"] == "delivered" and x["link"] == link]
+        assert len(good) > 0.95 * len(mine) > 0, f"{len(good)} of {len(mine)} to drone {to} by {link}"
+    return "near drone by mesh, far drone by satellite"
+
+
+@test
+def radio_check_works():
+    """The radio check recovers a known answer from made-up flights"""
+    r = subprocess.run([sys.executable, ROOT / "analysis/radio_check.py", "--self-test"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout[-300:] + r.stderr[-300:]
+    return "found the exponent, antenna and offset (this does not use real flights)"
+
+
+@test
+def hop_count_matches_ns3():
+    """Our routing copy, counting hops, behaves the same as ns-3's own"""
+    a, b = (sorted(run("06-large-swarm.toml", x, f"network.routing={x}").rows("packets"), key=lambda p: int(p["id"])) for x in ("olsr", "hops"))
+    for x in a + b:  # ours can also say why a packet was lost when it came back to its sender
+        x.pop("reason"), x.pop("lost_at")
+    assert a == b, "packet logs differ"
+    return "same result and latency for every packet"
+
+
+@test
+def better_routes():
+    """Link-quality routing delivers at least 95% with 25 drones, without lasting loops"""
+    rs = [run("06-large-swarm.toml", f"etx{s}", seed=s) for s in range(1, 6)]
+    share = sum(r.summary["links"]["mesh"]["delivered_share_settled"] for r in rs) / 5
+    loop = max(r.summary["loops"]["longest_s"] for r in rs)
+    assert share >= 0.95, f"{share:.1%}"
+    assert loop <= 1, f"a loop lasted {loop} s"
+    return f"{share:.1%} over 5 seeds, longest loop {loop:.2f} s"
+
+
+@test
+def empty_map_changes_nothing():
+    """A map with nothing in the way gives exactly the same results"""
+    far = "world.boxes=[{centre=[9000,9000],size=[5,5],height_m=5}]"
+    a, b = (run("06-large-swarm.toml", f"map{i}", *x) for i, x in enumerate(([], [far])))
+    for f in ("packets.csv", "trajectory.csv"):
+        assert (a.dir / f).read_text() == (b.dir / f).read_text(), f"{f} differs"
+    return "identical packets and paths"
+
+
+@test
+def building_blocks_and_relay_restores():
+    """A building breaks the link and a relay above the roof restores it"""
+    def share(r):
+        p = [x for x in r.rows("packets") if x["from"] == "1" and x["kind"] == "mavlink" and 60 <= float(x["sent_s"]) < 140 and x["result"] != "unfinished"]
+        return sum(x["result"] == "delivered" for x in p) / len(p)
+    alone = share(run("09-behind-a-building.toml", "alone", "vehicles.1.count=0"))
+    helped = share(run("09-behind-a-building.toml", "relay"))
+    assert alone < 0.05 and helped > 0.95, f"{alone:.0%} alone, {helped:.0%} with the relay"
+    return f"{alone:.0%} delivered alone, {helped:.0%} with the relay"
+
+
+@test
+def hitting_a_building():
+    """Flying into a building is recorded as a crash"""
+    r = run("02-single-link.toml", "crash", "world.boxes=[{centre=[40,0],size=[20,400],height_m=100}]")
+    assert r.summary["drones"][0]["crashed"], "no crash recorded"
+    return f"crashed at {r.summary['drones'][0]['finished_at_s']:.0f} s"
+
+
+@test
+def ridge_blocks_the_mesh():
+    """Behind a ridge the drone carries on by satellite"""
+    r = run("10-over-the-ridge.toml", "ridge")
+    assert r.summary["drones_completed"] == 1 and r.summary["switches_to_satellite"] >= 2, "route not finished by satellite"
+    without = run("10-over-the-ridge.toml", "ridge-flat", "satellite.enabled=false")
+    assert without.summary["drones_completed"] == 0, "finished without the satellite, so it proves nothing"
+    return "finished its route; without the satellite it turned back"
+
+
+def satellite_delays(r):
+    return [(float(p["sent_s"]), float(p["latency_ms"])) for p in r.rows("packets") if p["link"] == "satellite" and p["result"] == "delivered"]
+
+
+@test
+def starlink_delay():
+    """Starlink's round trip is mostly 35 to 50 ms, with spikes every 15 s"""
+    r = run("11-starlink-congestion.toml", "starlink", "satellite.congestion.background_load=0")
+    d = satellite_delays(r)
+    trip = [2 * ms for _, ms in d]
+    inside = sum(35 <= t <= 50 for t in trip) / len(trip)
+    near = [ms for t, ms in d if (t - 12) % 15 < 0.4]
+    middle = sorted(ms for t, ms in d if 4 < (t - 12) % 15 < 11)
+    typical = middle[len(middle) // 2]
+    assert inside > 0.6, f"only {inside:.0%} inside"
+    assert max(near) > 2 * typical, f"no spike: {max(near):.0f} ms against {typical:.0f} ms"
+    return f"{inside:.0%} inside, spikes up to {2 * max(near):.0f} ms"
+
+
+@test
+def busy_satellite():
+    """As demand passes capacity, delay rises first and then packets drop"""
+    out = []
+    for kbps in (20000, 100, 40):  # half of it used by others; the drone needs about 25
+        r = run("11-starlink-congestion.toml", f"busy{kbps}", f"satellite.congestion.capacity_kbps={kbps}", "satellite.congestion.background_load=0.5")
+        d = sorted(ms for _, ms in satellite_delays(r))
+        out.append((d[len(d) // 2], 1 - r.summary["links"]["satellite"]["delivered_share"]))
+    (d1, l1), (d2, l2), (d3, l3) = out
+    assert d2 > 2 * d1 and l2 < 0.03, f"{out}"
+    assert d3 > d2 and l3 > 0.05, f"{out}"
+    return "; ".join(f"{d:.0f} ms and {l:.0%} lost" for d, l in out)
+
+
+@test
+def iridium_across_the_world():
+    """Iridium links a drone in Australia to a gateway in Arizona"""
+    r = run("12-iridium.toml", "iridium")
+    assert r.summary["drones_completed"] == 1 and r.summary["drones"][0]["landed"], "route not finished"
+    d = sorted(ms for _, ms in satellite_delays(r))
+    return f"route finished with {d[len(d) // 2]:.0f} ms each way"
+
+
+@test
+def orbit_download():
+    """Orbit files download politely: cached for 2 hours, and no retry after an error"""
+    import http.server, threading
+    asked = []
+
+    class Fake(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            good = len(asked) > 1
+            self.send_response(200 if good else 403)
+            self.end_headers()
+            self.wfile.write((ROOT / "crates/satellite/testdata/check.csv").read_bytes() if good else b"Forbidden")
+
+        def log_message(self, *_):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Fake)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = {**os.environ, "DRONEMESH_CELESTRAK": f"http://127.0.0.1:{server.server_port}", "DRONEMESH_ORBITS": str(TMP / "orbits"), "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+    codes = [subprocess.run([EXE, "orbits", "fetch", "iridium"], env=env, cwd=ROOT, capture_output=True).returncode for _ in range(3)]
+    server.shutdown()
+    assert codes[0] != 0 and codes[1:] == [0, 0], f"exit codes {codes}"
+    assert len(asked) == 2 and "GROUP=iridium-NEXT" in asked[0], f"requests {asked}"
+    return "tested against a stand-in server, not CelesTrak itself"
+
+
 def main():
     words = sys.argv[1:]
     failed = 0

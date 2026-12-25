@@ -6,6 +6,7 @@ pub const SYS_STATUS: u32 = 1;
 pub const ATTITUDE: u32 = 30;
 pub const GLOBAL_POSITION_INT: u32 = 33;
 pub const MISSION_REQUEST: u32 = 40;
+pub const MISSION_CURRENT: u32 = 42;
 pub const MISSION_COUNT: u32 = 44;
 pub const MISSION_ITEM_REACHED: u32 = 46;
 pub const MISSION_ACK: u32 = 47;
@@ -27,8 +28,11 @@ pub const CMD_CHANGE_SPEED: u16 = 178;
 pub const CMD_SET_MODE: u16 = 176;
 pub const CMD_MISSION_START: u16 = 300;
 pub const CMD_ARM: u16 = 400;
+pub const CMD_MESSAGE_INTERVAL: u16 = 511;
 
 pub const MODE_AUTO: u32 = 3;
+pub const MODE_RTL: u32 = 6;
+pub const MODE_FOLLOW: u32 = 23;
 pub const PREARM_OK: u32 = 0x1000_0000;
 pub const GCS_SYSTEM: u8 = 255;
 
@@ -39,6 +43,7 @@ const MESSAGES: &[(u32, u8, usize)] = &[
     (ATTITUDE, 39, 28),
     (GLOBAL_POSITION_INT, 104, 28),
     (MISSION_REQUEST, 230, 5),
+    (MISSION_CURRENT, 28, 2),
     (MISSION_COUNT, 221, 5),
     (MISSION_ITEM_REACHED, 11, 2),
     (MISSION_ACK, 153, 4),

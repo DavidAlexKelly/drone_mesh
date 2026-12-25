@@ -1,121 +1,22 @@
 //! Satellite links worked out from real or generated orbits.
 //!
 //! A packet travels drone → satellite → operator's gateway → ground station, or the reverse.
-//! Both the drone and the gateway must see the same satellite.
-use anyhow::{ensure, Context, Result};
-use chrono::{DateTime, NaiveDateTime, TimeDelta};
-use dm_config::{Loaded, SatelliteCfg};
+//! Between two drones it goes up from one, through the gateway, and up again to the other.
+mod sky;
+pub use sky::Sky;
+
+use anyhow::Result;
+use chrono::Timelike;
+use dm_config::{Handover, Loaded, SatelliteCfg};
 use dm_core::geo::Geo;
 use dm_core::math::{v3, Vec3};
 use dm_core::rng::Rng;
-use dm_core::{from_secs, secs, Delivery, NodeId, NodeState, PacketMeta, Satellite, SatelliteView, Time, GROUND, SECOND};
+use dm_core::{from_secs, secs, Delivery, Loss, NodeId, NodeState, Reason, Satellite, SatelliteView, Step, Time, Traffic, World, GROUND, SECOND};
 use std::collections::HashMap;
-use std::f64::consts::TAU;
+use std::sync::Arc;
 
 const LIGHT: f64 = 299_792_458.0;
-const MU: f64 = 3.986_004_418e14;
-const EARTH_MEAN: f64 = 6_371_000.0;
-
-enum Orbits {
-    Tle(Vec<(String, sgp4::Elements, sgp4::Constants)>),
-    /// name, tilt of the plane, starting longitude, starting angle; one radius and speed for all
-    Circular { sats: Vec<(String, f64, f64)>, radius: f64, speed: f64, tilt: f64 },
-}
-
-pub struct Sky {
-    orbits: Orbits,
-    start: NaiveDateTime,
-}
-
-impl Sky {
-    pub fn new(l: &Loaded) -> Result<Sky> {
-        let c = &l.scenario.satellite;
-        let start = DateTime::parse_from_rfc3339(&c.start_utc)?.naive_utc();
-        if let Some(file) = &c.orbits {
-            let path = l.file(file);
-            let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-            return Sky::from_tle(&text, start).with_context(|| format!("in {}", path.display()));
-        }
-        let k = &c.constellation;
-        let (p, s) = (k.planes as f64, k.satellites_per_plane as f64);
-        let sats = (0..k.planes)
-            .flat_map(|i| (0..k.satellites_per_plane).map(move |j| (i, j)))
-            .map(|(i, j)| {
-                let node = TAU * i as f64 / p;
-                let angle = TAU * (j as f64 / s + k.phasing as f64 * i as f64 / (p * s));
-                (format!("P{:02}-S{:02}", i + 1, j + 1), node, angle)
-            })
-            .collect();
-        let radius = EARTH_MEAN + k.altitude_km * 1000.0;
-        Ok(Sky {
-            orbits: Orbits::Circular { sats, radius, speed: (MU / radius.powi(3)).sqrt(), tilt: k.inclination_deg.to_radians() },
-            start,
-        })
-    }
-
-    pub fn from_tle(text: &str, start: NaiveDateTime) -> Result<Sky> {
-        // Works with or without name lines, and with Windows line endings.
-        let (mut name, mut first, mut sats) = (None, None, vec![]);
-        for line in text.lines().map(str::trim_end).filter(|l| !l.is_empty()) {
-            if line.starts_with("1 ") && line.len() >= 68 {
-                first = Some(line);
-            } else if let (true, Some(one)) = (line.starts_with("2 ") && line.len() >= 68, first) {
-                let e = sgp4::Elements::from_tle(None, one.as_bytes(), line.as_bytes())
-                    .map_err(|e| anyhow::anyhow!("bad orbit data near `{line}`: {e}"))?;
-                let k = sgp4::Constants::from_elements(&e).map_err(|e| anyhow::anyhow!("bad orbit near `{line}`: {e}"))?;
-                sats.push((name.take().unwrap_or_else(|| e.norad_id.to_string()), e, k));
-                first = None;
-            } else {
-                name = Some(line.trim_start_matches("0 ").trim().to_string());
-            }
-        }
-        ensure!(!sats.is_empty(), "no two-line orbit data found");
-        Ok(Sky { orbits: Orbits::Tle(sats), start })
-    }
-
-    pub fn len(&self) -> usize {
-        match &self.orbits {
-            Orbits::Tle(s) => s.len(),
-            Orbits::Circular { sats, .. } => sats.len(),
-        }
-    }
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-    fn sat_name(&self, i: usize) -> &str {
-        match &self.orbits {
-            Orbits::Tle(s) => &s[i].0,
-            Orbits::Circular { sats, .. } => &sats[i].0,
-        }
-    }
-
-    /// Every satellite's Earth-fixed position in metres. `None` where the orbit data has expired.
-    pub fn positions(&self, t: Time) -> Vec<Option<Vec3>> {
-        let now = self.start + TimeDelta::nanoseconds(t as i64);
-        let (s, c) = sgp4::iau_epoch_to_sidereal_time(sgp4::julian_years_since_j2000(&now)).sin_cos();
-        let fixed = |v: Vec3| v3(c * v.x + s * v.y, -s * v.x + c * v.y, v.z);
-        match &self.orbits {
-            Orbits::Tle(sats) => sats
-                .iter()
-                .map(|(_, e, k)| {
-                    let m = e.datetime_to_minutes_since_epoch(&now).ok()?;
-                    let p = k.propagate(m).ok()?.position;
-                    Some(fixed(v3(p[0], p[1], p[2]) * 1000.0)).filter(|p| p.is_finite())
-                })
-                .collect(),
-            Orbits::Circular { sats, radius, speed, tilt } => {
-                let (st, ct) = tilt.sin_cos();
-                sats.iter()
-                    .map(|(_, node, angle)| {
-                        let (su, cu) = (angle + speed * secs(t)).sin_cos();
-                        let (sn, cn) = node.sin_cos();
-                        Some(fixed(v3(cn * cu - sn * su * ct, sn * cu + cn * su * ct, su * st) * *radius))
-                    })
-                    .collect()
-            }
-        }
-    }
-}
+const UPDATE_EVERY: Time = SECOND / 2;
 
 /// Distance in metres and angle above the horizon in degrees.
 pub fn look(from: Geo, sat: Vec3) -> (f64, f64) {
@@ -124,89 +25,264 @@ pub fn look(from: Geo, sat: Vec3) -> (f64, f64) {
     (r, (d.dot(from.up()) / r).clamp(-1.0, 1.0).asin().to_degrees())
 }
 
+/// Direction to a satellite as north, east and down.
+fn direction(from: Geo, sat: Vec3) -> Vec3 {
+    let d = sat - from.ecef();
+    let d = d * (1.0 / d.norm());
+    let (sp, cp) = from.lat_deg.to_radians().sin_cos();
+    let (sl, cl) = from.lon_deg.to_radians().sin_cos();
+    v3(d.dot(v3(-sp * cl, -sp * sl, cp)), d.dot(v3(-sl, cl, 0.0)), -d.dot(from.up()))
+}
+
+/// Share of the clear-sky data rate left when it rains.
+pub fn rain_factor(mm_h: f64, ghz: f64, elevation_deg: f64) -> f64 {
+    if mm_h <= 0.0 || ghz < 4.0 {
+        return 1.0;
+    }
+    // Loss per km at 12 GHz from ITU-R P.838, scaled by frequency squared. Rain is taken to
+    // fill the lowest 3 km, and the slanted path through it is capped at 10 km.
+    let per_km = 0.0239 * mm_h.powf(1.18) * (ghz / 12.0).powi(2);
+    let db = per_km * (3.0 / elevation_deg.to_radians().sin().max(0.1)).min(10.0);
+    // An assumed 12 dB of signal above noise on a clear day.
+    let rate = |snr_db: f64| (1.0 + 10f64.powf(snr_db / 10.0)).log2();
+    rate(12.0 - db) / rate(12.0)
+}
+
 struct Serving {
     index: usize,
     view: SatelliteView,
-    /// No service until this time, while changing satellite.
+    rain: f64,
+}
+
+/// Interruptions for one drone.
+#[derive(Default)]
+struct Breaks {
     gap_until: Time,
+    next_beam: Time,
+    next_outage: Time,
+}
+
+/// One queue: when it empties, and how much may wait.
+#[derive(Clone, Copy, Default)]
+struct Queue {
+    free: Time,
+}
+
+impl Queue {
+    /// Returns when the packet has been sent, or `None` if there is no room.
+    fn push(&mut self, at: Time, bytes: u16, kbps: f64, limit_kb: f64) -> Option<Time> {
+        let waiting_kb = secs(self.free.saturating_sub(at)) * kbps / 8.0;
+        if waiting_kb > limit_kb {
+            return None;
+        }
+        self.free = self.free.max(at) + (bytes as f64 * 8.0 / kbps * 1e6) as Time;
+        Some(self.free)
+    }
 }
 
 pub struct OrbitLinks {
     c: SatelliteCfg,
     sky: Sky,
+    world: Arc<dyn World>,
     site: Geo,
     gateway: Geo,
     rng: Rng,
     next_update: Time,
+    cycle: i64,
+    /// Seconds from the last scheduled change to time zero.
+    phase_s: f64,
+    /// Local solar hour at time zero.
+    hour: f64,
+    wander: f64,
+    load: f64,
     serving: HashMap<NodeId, Serving>,
-    /// Drone and direction (true = from the drone) to when that link is next free.
-    busy_until: HashMap<(NodeId, bool), Time>,
+    breaks: HashMap<NodeId, Breaks>,
+    /// Drone and direction (true = from the drone).
+    queues: HashMap<(NodeId, bool), Queue>,
+    shared: [Queue; 2],
+    /// Keeps each stream in order. Real links do not reorder packets.
+    last_out: HashMap<(NodeId, NodeId), Time>,
     flying: Vec<Delivery>,
+    changes: Vec<(Time, NodeId, String)>,
 }
 
-const UPDATE_EVERY: Time = SECOND / 2;
-
 impl OrbitLinks {
-    pub fn new(l: &Loaded) -> Result<OrbitLinks> {
+    pub fn new(l: &Loaded, world: Arc<dyn World>) -> Result<OrbitLinks> {
         let (c, s) = (l.scenario.satellite.clone(), &l.scenario.site);
+        let sky = Sky::new(l)?;
+        let t = sky.start.time();
+        let day_s = t.num_seconds_from_midnight() as f64 + t.nanosecond() as f64 * 1e-9;
         Ok(OrbitLinks {
-            sky: Sky::new(l)?,
             site: Geo { lat_deg: s.latitude, lon_deg: s.longitude, alt_m: s.altitude_m },
             gateway: Geo { lat_deg: c.gateway[0], lon_deg: c.gateway[1], alt_m: 0.0 },
             rng: Rng::new(l.scenario.seed, 200),
             next_update: 0,
+            cycle: i64::MIN,
+            phase_s: (day_s - c.schedule_offset_s).rem_euclid(c.schedule_s),
+            hour: (day_s / 3600.0 + s.longitude / 15.0).rem_euclid(24.0),
+            wander: 0.0,
+            load: 0.0,
             serving: HashMap::new(),
-            busy_until: HashMap::new(),
+            breaks: HashMap::new(),
+            queues: HashMap::new(),
+            shared: Default::default(),
+            last_out: HashMap::new(),
             flying: vec![],
+            changes: vec![],
+            sky,
+            world,
             c,
         })
     }
 
-    fn update(&mut self, now: Time, nodes: &[NodeState]) {
+    pub fn sky(&self) -> &Sky {
+        &self.sky
+    }
+
+    /// Satellite changes since the last call: time, drone and new satellite.
+    pub fn take_changes(&mut self) -> Vec<(Time, NodeId, String)> {
+        std::mem::take(&mut self.changes)
+    }
+
+    fn exponential(&mut self, mean_s: f64) -> Time {
+        from_secs(-(1.0 - self.rng.uniform()).ln() * mean_s)
+    }
+
+    /// Share of the area's capacity used by other people.
+    fn update_load(&mut self, now: Time, dt_s: f64) {
+        let g = &self.c.congestion;
+        let hour = self.hour + secs(now) / 3600.0;
+        let daily = if g.daily_pattern { 0.6 + 0.4 * ((hour - 20.0) / 24.0 * std::f64::consts::TAU).cos() } else { 1.0 };
+        // Wanders over about a minute.
+        let keep = (-dt_s / 60.0).exp();
+        self.wander = self.wander * keep + self.rng.normal() * g.variation * (1.0 - keep * keep).sqrt();
+        self.load = (g.background_load * daily + self.wander).clamp(0.0, 0.99);
+    }
+
+    fn update(&mut self, now: Time, nodes: &[NodeState], scheduled: bool) {
         let min = self.c.min_elevation_deg;
-        let usable: Vec<(usize, Vec3, f64)> = self
-            .sky
-            .positions(now)
-            .into_iter()
+        let at = self.sky.positions(now);
+        let down: Vec<(usize, f64)> = at
+            .iter()
             .enumerate()
             .filter_map(|(i, p)| {
-                let p = p?;
-                let (r, up) = look(self.gateway, p);
-                (up >= min).then_some((i, p, r))
+                let (r, up) = look(self.gateway, (*p)?);
+                (up >= min).then_some((i, r))
             })
             .collect();
+        let usable: Vec<(usize, Vec3, f64)> = if self.c.cross_links {
+            let far = self.sky.distances(&at, &down);
+            (0..at.len()).filter(|&i| far[i].is_finite()).filter_map(|i| Some((i, at[i]?, far[i]))).collect()
+        } else {
+            down.iter().filter_map(|&(i, r)| Some((i, at[i]?, r))).collect()
+        };
         for n in nodes.iter().filter(|n| n.id != GROUND) {
             let here = self.site.offset(n.pos);
             let seen: Vec<_> = usable
                 .iter()
-                .map(|&(i, p, down)| (i, look(here, p), down))
-                .filter(|(_, (_, up), _)| *up >= min && n.satellite_on)
+                .filter(|_| n.satellite_on)
+                .map(|&(i, p, down)| (i, p, look(here, p), down))
+                .filter(|(_, p, (_, up), _)| *up >= min && !self.world.sky_blocked(n.pos, direction(here, *p)))
                 .collect();
-            let before = self.serving.get(&n.id);
-            // Keep the current satellite while it is usable, then take the highest one.
-            let pick = seen
-                .iter()
-                .find(|s| before.is_some_and(|b| b.index == s.0))
-                .or_else(|| seen.iter().max_by(|a, b| a.1 .1.total_cmp(&b.1 .1)));
-            match pick {
-                None => {
-                    self.serving.remove(&n.id);
+            let before = self.serving.get(&n.id).map(|s| s.index);
+            let highest = || seen.iter().max_by(|a, b| a.2 .1.total_cmp(&b.2 .1));
+            let same = seen.iter().find(|s| Some(s.0) == before);
+            let pick = if self.c.handover == Handover::Scheduled && (scheduled || same.is_none()) {
+                // The operator's choice is not published. Measurements show that high satellites
+                // are preferred but not always chosen.
+                let total: f64 = seen.iter().map(|s| (s.2 .1 - min + 1.0).powi(2)).sum();
+                let mut x = self.rng.uniform() * total;
+                seen.iter().find(|s| {
+                    x -= (s.2 .1 - min + 1.0).powi(2);
+                    x <= 0.0
+                })
+            } else {
+                same.or_else(highest)
+            };
+            let gap = now + from_secs(self.c.handover_ms / 1000.0);
+            let Some(&(index, _, (range, up), down)) = pick else {
+                if self.serving.remove(&n.id).is_some() {
+                    self.changes.push((now, n.id, "none".into()));
                 }
-                Some(&(index, (range, up), down)) => {
-                    let gap_until = match before {
-                        Some(b) if b.index == index => b.gap_until,
-                        Some(_) => now + from_secs(self.c.handover_ms / 1000.0),
-                        None => now,
-                    };
-                    let view = SatelliteView {
-                        name: self.sky.sat_name(index).to_string(),
-                        elevation_deg: up,
-                        delay_ms: (range + down) / LIGHT * 1000.0 + self.c.processing_ms,
-                    };
-                    self.serving.insert(n.id, Serving { index, view, gap_until });
-                }
+                continue;
+            };
+            let b = self.breaks.entry(n.id).or_default();
+            if before != Some(index) {
+                self.changes.push((now, n.id, self.sky.name(index).to_string()));
             }
+            // A scheduled change interrupts service even if the satellite stays the same.
+            if before.is_some() && (before != Some(index) || scheduled) {
+                b.gap_until = b.gap_until.max(gap);
+            }
+            let view = SatelliteView {
+                name: self.sky.name(index).to_string(),
+                elevation_deg: up,
+                delay_ms: (range + down) / LIGHT * 1000.0 + self.c.processing_ms,
+            };
+            let rain = rain_factor(self.c.rain_mm_h, self.c.frequency_ghz, up);
+            self.serving.insert(n.id, Serving { index, view, rain });
         }
+        self.update_breaks(now, nodes);
+    }
+
+    fn update_breaks(&mut self, now: Time, nodes: &[NodeState]) {
+        let (beam_s, every_s, length_s) = (self.c.beam_change_s, self.c.outage_every_s, self.c.outage_s);
+        for n in nodes.iter().filter(|n| n.id != GROUND) {
+            let mut b = self.breaks.remove(&n.id).unwrap_or_default();
+            if beam_s > 0.0 && now >= b.next_beam {
+                if b.next_beam > 0 {
+                    b.gap_until = b.gap_until.max(now + from_secs(self.c.handover_ms / 1000.0));
+                }
+                b.next_beam = now + self.exponential(beam_s).max(1);
+            }
+            if every_s > 0.0 && now >= b.next_outage {
+                if b.next_outage > 0 {
+                    let length = length_s * (0.6 + 0.8 * self.rng.uniform());
+                    b.gap_until = b.gap_until.max(now + from_secs(length));
+                    self.changes.push((now, n.id, format!("outage of {length:.0} s")));
+                }
+                b.next_outage = now + self.exponential(every_s).max(1);
+            }
+            self.breaks.insert(n.id, b);
+        }
+    }
+
+    /// Extra delay around scheduled changes.
+    fn spike(&mut self, t: Time) -> f64 {
+        if self.c.handover != Handover::Scheduled || self.c.spike_ms == 0.0 {
+            return 0.0;
+        }
+        let into = (self.phase_s + secs(t)).rem_euclid(self.c.schedule_s) * 1000.0;
+        let near = into < self.c.spike_after_ms || self.c.schedule_s * 1000.0 - into < self.c.spike_before_ms;
+        if near { self.c.spike_ms * self.rng.uniform() } else { 0.0 }
+    }
+
+    /// Carry a packet over one drone's link. Returns when it gets to the other side.
+    fn cross(&mut self, drone: NodeId, up: bool, at: Time, bytes: u16) -> Result<Time, Reason> {
+        let Some(s) = self.serving.get(&drone).filter(|s| s.rain > 0.1) else { return Err(Reason::NoSatellite) };
+        let (rain, delay) = (s.rain, s.view.delay_ms);
+        let rate = if up || self.c.down_kbps == 0.0 { self.c.rate_kbps } else { self.c.down_kbps };
+        let limit = self.c.congestion.queue_kb;
+        let ready = at.max(self.breaks.get(&drone).map_or(0, |b| b.gap_until));
+        // Data that arrives during a gap still has to fit in the queue.
+        let q = self.queues.entry((drone, up)).or_default();
+        if ready > at && q.free < ready {
+            q.free = ready;
+        }
+        let mut t = if q.free > at && ready > at {
+            // Only the part beyond the gap is data.
+            q.push(ready, bytes, rate * rain, limit)
+        } else {
+            q.push(at, bytes, rate * rain, limit)
+        }
+        .ok_or(Reason::QueueFull)?;
+        let total = self.c.congestion.capacity_kbps;
+        if total > 0.0 {
+            t = self.shared[up as usize].push(t, bytes, total * (1.0 - self.load), limit).ok_or(Reason::QueueFull)?;
+        }
+        let jitter = if self.c.jitter_ms > 0.0 { (self.rng.normal() * self.c.jitter_ms).abs() } else { 0.0 };
+        let extra = jitter + self.spike(t);
+        Ok(t + ((delay + extra) * 1e6) as Time)
     }
 }
 
@@ -215,94 +291,53 @@ impl Satellite for OrbitLinks {
         "orbits"
     }
 
-    fn advance(&mut self, until: Time, nodes: &[NodeState], send: &[PacketMeta]) -> Result<Vec<Delivery>> {
-        if until >= self.next_update {
-            self.update(until, nodes);
-            self.next_update = until + UPDATE_EVERY;
+    fn advance(&mut self, s: &Step) -> Result<Traffic> {
+        let cycle = ((self.phase_s + secs(s.until)) / self.c.schedule_s).floor() as i64;
+        let scheduled = self.c.handover == Handover::Scheduled && cycle != self.cycle;
+        if s.until >= self.next_update || scheduled {
+            self.update_load(s.until, secs(UPDATE_EVERY));
+            self.update(s.until, s.nodes, scheduled);
+            self.next_update = s.until + UPDATE_EVERY;
+            self.cycle = cycle;
         }
-        for p in send {
-            let up = p.dst == GROUND;
-            let drone = if up { p.src } else { p.dst };
+        let mut out = Traffic::default();
+        for p in s.send {
             let lost = self.rng.uniform() < self.c.loss;
             // Events act at once; the orbit update above runs only twice a second.
-            let on = nodes.iter().any(|n| n.id == drone && n.satellite_on);
-            let Some(s) = self.serving.get(&drone).filter(|_| on && !lost) else { continue };
-            let free = self.busy_until.entry((drone, up)).or_insert(0);
-            let sent = p.sent.max(*free).max(s.gap_until) + (p.bytes as f64 * 8.0 / self.c.rate_kbps * 1e6) as Time;
-            *free = sent;
-            self.flying.push(Delivery { id: p.id, at: sent + (s.view.delay_ms * 1e6) as Time, relays: vec![] });
+            let on = |id: NodeId| id == GROUND || s.nodes.iter().any(|n| n.id == id && n.satellite_on);
+            let mut result = if !on(p.src) || !on(p.dst) {
+                Err(Reason::NoSatellite)
+            } else if lost {
+                Err(Reason::Random)
+            } else {
+                Ok(p.sent)
+            };
+            if p.src != GROUND {
+                result = result.and_then(|t| self.cross(p.src, true, t, p.bytes));
+            }
+            if p.dst != GROUND {
+                result = result.and_then(|t| self.cross(p.dst, false, t, p.bytes));
+            }
+            match result {
+                Ok(at) => {
+                    let last = self.last_out.entry((p.src, p.dst)).or_insert(0);
+                    *last = at.max(*last);
+                    self.flying.push(Delivery { id: p.id, at: *last, to: p.dst, relays: vec![] });
+                }
+                Err(reason) => out.lost.push(Loss { id: p.id, reason, node: p.src }),
+            }
         }
-        let (mut done, rest): (Vec<_>, Vec<_>) = self.flying.drain(..).partition(|d| d.at <= until);
+        let (mut done, rest): (Vec<_>, Vec<_>) = self.flying.drain(..).partition(|d| d.at <= s.until);
         self.flying = rest;
         done.sort_by_key(|d| (d.at, d.id));
-        Ok(done)
+        out.delivered = done;
+        Ok(out)
     }
 
     fn view(&self, node: NodeId) -> Option<SatelliteView> {
-        self.serving.get(&node).map(|s| s.view.clone())
+        self.serving.get(&node).filter(|s| s.rain > 0.1).map(|s| s.view.clone())
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Compared with Skyfield, an independent satellite tracker (see scripts/satellite_check.py).
-    #[test]
-    fn matches_skyfield() {
-        let tle = include_str!("../testdata/check.tle");
-        let site = Geo { lat_deg: -35.363262, lon_deg: 149.165237, alt_m: 584.0 };
-        let mut n = 0;
-        for line in include_str!("../testdata/skyfield.csv").lines().skip(1) {
-            let f: Vec<&str> = line.split(',').collect();
-            let start = DateTime::parse_from_rfc3339(f[1]).unwrap().naive_utc();
-            let sky = Sky::from_tle(tle, start).unwrap();
-            let i = (0..sky.len()).find(|&i| sky.sat_name(i) == f[0]).unwrap();
-            let (range, up) = look(site, sky.positions(0)[i].unwrap());
-            let (want_up, want_km): (f64, f64) = (f[2].parse().unwrap(), f[3].parse().unwrap());
-            assert!((up - want_up).abs() < 0.05, "{line}: elevation {up}");
-            assert!((range / 1000.0 - want_km).abs() < 1.0, "{line}: range {range}");
-            n += 1;
-        }
-        assert!(n >= 10);
-    }
-
-    fn links(extra: &str) -> OrbitLinks {
-        let text = format!("schema=1\n[[vehicles]]\nkind='path'\nroute=[[1,1,9]]\n[satellite]\nenabled=true\nloss=0.0\n{extra}");
-        OrbitLinks::new(&Loaded { scenario: dm_config::parse(&text, &[]).unwrap(), dir: ".".into() }).unwrap()
-    }
-    fn nodes(on: bool) -> [NodeState; 2] {
-        [0, 1].map(|id| NodeState { id, pos: Vec3::ZERO, vel: Vec3::ZERO, antenna: v3(0.0, 0.0, -1.0), radio_on: true, satellite_on: on })
-    }
-
-    #[test]
-    fn delay_is_distance_over_light_speed() {
-        let mut s = links("processing_ms = 0.0");
-        s.advance(1, &nodes(true), &[]).unwrap();
-        let v = s.view(1).expect("a dense constellation always has cover");
-        // Up and down at 550 km: from 3.7 ms overhead to about 7.6 ms at 25 degrees.
-        assert!(v.delay_ms > 3.6 && v.delay_ms < 7.8, "{v:?}");
-        let p = PacketMeta { id: 9, src: 1, dst: 0, bytes: 125, sent: 1 };
-        assert!(s.advance(2_000_000, &nodes(true), &[p]).unwrap().is_empty());
-        let d = s.advance(20_000_000, &nodes(true), &[]).unwrap();
-        let want = 1.0 + v.delay_ms; // 125 bytes at 1000 kbit/s takes 1 ms
-        assert!((d[0].at as f64 / 1e6 - want).abs() < 0.01);
-    }
-    #[test]
-    fn switched_off_means_lost() {
-        let mut s = links("");
-        s.advance(1, &nodes(true), &[]).unwrap();
-        let p = PacketMeta { id: 9, src: 1, dst: 0, bytes: 125, sent: 1 };
-        assert!(s.advance(SECOND, &nodes(false), &[p]).unwrap().is_empty());
-        assert!(s.view(1).is_none());
-    }
-    #[test]
-    fn sparse_constellation_has_gaps() {
-        let mut s = links("[satellite.constellation]\nplanes = 2\nsatellites_per_plane = 2");
-        let seen = (0..200).filter(|i| {
-            s.advance(i * 30 * SECOND, &nodes(true), &[]).unwrap();
-            s.view(1).is_some()
-        });
-        assert!(seen.count() < 60);
-    }
-}
+mod tests;

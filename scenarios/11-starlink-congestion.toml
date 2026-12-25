@@ -1,0 +1,23 @@
+# One drone controlled only by a Starlink-like satellite link, sharing a busy area.
+# Real orbits:  dronemesh orbits fetch starlink
+#   then add  --set satellite.orbits=../orbits/starlink.csv --set satellite.start_utc=orbits
+schema = 1
+name = "starlink-congestion"
+seed = 1
+duration_s = 200
+
+[[vehicles]]
+kind = "arducopter"
+route = [[150, 0, 40], [150, 150, 40], [0, 150, 40]]
+
+[satellite]
+enabled = true
+system = "starlink"
+
+[satellite.congestion]
+capacity_kbps = 20000
+background_load = 0.9
+variation = 0.1
+
+[link_policy]
+kind = "satellite_only"

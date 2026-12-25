@@ -1,12 +1,13 @@
 # DroneMesh
 
-Simulates drones, their mesh radio network and a satellite backup together, so that a bad
-link really does affect the flight. Each drone runs the real ArduPilot software.
+Simulates drones, their mesh radio network and satellite links together, so that a bad link really
+does affect the flight. Each drone runs the real ArduPilot software. Drones can follow each other,
+terrain and buildings block signals, and satellites can behave like Starlink or Iridium.
 
 ```
 ArduPilot (one per drone)  ⇄  Rust coordinator  ⇄  ns-3 (Wi-Fi mesh)
                                flight physics, clock,
-                               satellites, link choice
+                               satellites, terrain
 ```
 
 ## Set up a Mac
@@ -20,7 +21,8 @@ scripts/setup.sh
 ```
 
 This downloads ArduPilot and ns-3 into `external/` and builds them. The first build takes a
-while; later runs are quick. It also works on Linux.
+while; later runs are quick. It also works on Linux. **After updating DroneMesh, run it again**, because
+the two halves of the mesh must match.
 
 ## Run something
 
@@ -38,6 +40,13 @@ python3 scripts/acceptance.py                                    # checks everyt
 | `04-satellite-backup` | Leaving mesh range and carrying on by satellite |
 | `05-crowded-airwaves` | Other transmitters on the same channel |
 | `06-large-swarm` | 25 simple drones on the ns-3 mesh |
+| `07-follow-the-leader` | One drone following another using only mesh messages |
+| `08-formation` | Five drones in formation |
+| `09-behind-a-building` | A building cuts the link and a relay restores it |
+| `10-over-the-ridge` | A hill blocks the mesh, so the drone uses satellite |
+| `11-starlink-congestion` | Control over a busy Starlink-like link |
+| `12-iridium` | A drone in Australia, a gateway in Arizona |
+| `13-talk-by-satellite` | Two drones messaging by satellite |
 
 ## Change things
 
@@ -53,9 +62,48 @@ dronemesh sweep scenarios/05-crowded-airwaves.toml \
 (`dronemesh` here means `target/release/dronemesh`.) Notes on each setting are in
 `crates/config/src/model.rs`.
 
-**Real satellites:** save two-line orbit data (from [CelesTrak](https://celestrak.org), for
-example) in `orbits/`, then set `satellite.orbits = "../orbits/<file>"` and a `satellite.start_utc`
-within a few days of that data. Without it, an evenly spread made-up constellation is used.
+**Routes through the mesh:** set `network.routing`.
+
+| Value | Chooses |
+| --- | --- |
+| `olsr` | Fewest hops, using ns-3's own OLSR. The default |
+| `etx` | Fewest expected transmissions, which avoids weak links |
+| `etx_speed` | The same, also avoiding drones that are moving apart |
+| `best_possible` | A benchmark that knows every link perfectly. No real network can do this |
+| `direct` | No relaying |
+
+Average share of packets delivered after the first 5 seconds, over 20 seeds of 40 seconds each:
+
+| Swarm | `olsr` | `etx` | `etx_speed` | `best_possible` |
+| --- | --- | --- | --- | --- |
+| 10 moving | 95.9% | 99.8% | 100.0% | 100.0% |
+| 25 moving | 86.3% | 99.9% | 99.9% | 100.0% |
+| 50 moving | 73.1% | 99.8% | 99.8% | 99.9% |
+| 10 still | 99.8% | 99.9% | 100.0% | 100.0% |
+| 25 still | 94.4% | 100.0% | 100.0% | 100.0% |
+| 50 still | 85.8% | 99.9% | 99.9% | 99.9% |
+
+This is one layout, with drones 60 m apart, so repeat it for yours with
+`python3 analysis/compare_routing.py`. No packets kept looping for more than 1 second. In these
+tests `etx_speed` was no better than `etx`.
+
+**Drones together:** `[drone_messages]` sets how often drones share positions, who follows whom, and
+any other messages between them. If a follower hears nothing for 3 seconds, ArduPilot stops following.
+If the ground station loses the leader for 10 seconds, it calls the follower home.
+
+**Terrain and buildings:** in `[world]`, `terrain` reads GeoTIFF, `.hgt` or `.asc` heights in latitude and longitude,
+`buildings` reads GeoJSON outlines, and `boxes` adds simple blocks. All heights in a route are above
+the takeoff point. `maps/example-ridge.asc` is invented.
+
+**Real satellites:** download today's orbits, then use them:
+
+```bash
+dronemesh orbits fetch starlink      # or iridium; at most once every 2 hours
+dronemesh run scenarios/11-starlink-congestion.toml \
+    --set satellite.orbits=../orbits/starlink.csv --set satellite.start_utc=orbits
+```
+
+Without a file, an evenly spread made-up constellation is used. Old two-line (TLE) files still work.
 
 **Watch live:** open QGroundControl, then add
 `--set time.speed=1 --set ground.qgroundcontrol=true`. Its commands also cross the simulated radio.
@@ -69,6 +117,7 @@ Each run gets a folder in `runs/`:
 | `summary.json` | Totals |
 | `trajectory.csv` | Where each drone was |
 | `packets.csv` | Every packet: link, result, latency and relays |
+| `neighbours.csv`, `following.csv` | How old shared positions were, and how well drones followed |
 | `events.csv` | Waypoints, link changes and ArduPilot's messages |
 | `round_trips.csv` | Command round-trip times |
 | `settings.toml` | Every setting used. Run it again to repeat the run. |
@@ -91,18 +140,31 @@ uploaded and ArduPilot's own checks must pass.
 | Settings | `crates/config` | |
 | Drones and physics | `crates/vehicle` | implement `Vehicle` |
 | Mesh | `crates/network`, `ns3-adapter` | implement `Network`, or follow `docs/ns3-protocol.md` |
+| Terrain and buildings | `crates/world` | implement `World` |
 | Satellites | `crates/satellite` | implement `Satellite` |
 | Mesh or satellite? | `crates/policy` | implement `LinkPolicy` |
 | Clock and ground station | `crates/engine` | |
 | Results | `crates/record` | |
 
+## Checking the radio model
+
+`python3 analysis/radio_check.py` compares the radio model with measurements. See
+`measurements/README.md`.
+
+- **Checked:** against published averages at 2.4 GHz, 35 to 200 m out and 9 to 122 m up, the shape is
+  typically 1.6 dB out with even antennas and 2.3 dB with rod antennas. Overall strength could not
+  be tested, because the gain of those antennas is not given.
+- **Not checked yet:** whole flights the model has not seen. That needs a 261 MB download by browser.
+- `open_field` uses a published distance exponent. `suburban` and `urban` are assumptions.
+
 ## Limits
 
-- Results have been checked against theory and an independent satellite tracker, not real flights.
-- No buildings, terrain, or collisions between drones.
-- The mesh uses Wi-Fi at 2.4 GHz with a fixed data rate, and OLSR chooses paths by fewest hops. With
-  fading, OLSR often picks weak long links; that is how it behaves in reality too.
-- Satellites have orbits, delay, handovers, a data rate and random loss, but no weather or congestion.
+- The mesh is Wi-Fi at 2.4 GHz with a fixed data rate.
+- Signals bend over hills and roofs and round corners, and weaken through walls, but do not reflect
+  between buildings.
+- Drones can hit buildings and the ground, but pass through each other.
+- Starlink does not publish how it picks satellites or shares capacity. Those parts, and Iridium's
+  equipment delay, are estimates. Weather is limited to steady rain.
 - Only four-motor drones have a physics model.
 
 ns-3 is GPLv2 and ArduPilot is GPLv3. `ns3-adapter/` links with ns-3. Check the terms before sharing builds.

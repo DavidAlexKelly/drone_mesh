@@ -1,8 +1,8 @@
 //! Talks to the ns-3 program in `ns3-adapter/` over a local socket.
 //! The message format is described in docs/ns3-protocol.md.
 use anyhow::{bail, ensure, Context, Result};
-use dm_config::{Antenna, Fading, NetworkCfg, Routing};
-use dm_core::{Delivery, Network, NodeState, PacketMeta, Time};
+use dm_config::{Antenna, Fading, NetworkCfg};
+use dm_core::{Delivery, Loss, Network, Reason, Step, Traffic};
 use std::io::{BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 pub const MAGIC: u32 = 0x4853_4D44; // "DMSH"
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 const HELLO: u8 = 0;
 const STEP: u8 = 1;
 const RESULT: u8 = 2;
@@ -50,7 +50,10 @@ impl Ns3 {
             .arg(format!("--nodes={}", drones + 1))
             // ns-3 needs a seed above zero.
             .arg(format!("--seed={}", seed % 0x7FFF_FFFF + 1))
-            .arg(format!("--olsr={}", onoff(c.routing == Routing::Olsr)))
+            .arg(format!("--routing={}", c.routing.as_str()))
+            .arg(format!("--maxHops={}", c.max_hops))
+            .arg(format!("--speedWeight={}", c.speed_weight))
+            .arg(format!("--ground={}", c.ground_reflection))
             .arg(format!("--hello={}", c.olsr_hello_s))
             .arg(format!("--tc={}", c.olsr_tc_s))
             .arg(format!("--rate={}", c.wifi_rate))
@@ -118,7 +121,8 @@ impl Network for Ns3 {
     fn name(&self) -> &str {
         "ns3"
     }
-    fn advance(&mut self, until: Time, nodes: &[NodeState], send: &[PacketMeta]) -> Result<Vec<Delivery>> {
+    fn advance(&mut self, s: &Step) -> Result<Traffic> {
+        let Step { until, nodes, send, blocked } = *s;
         let b = &mut self.buf;
         b.clear();
         b.extend([0; 4]);
@@ -134,6 +138,12 @@ impl Network for Ns3 {
                     b.extend(x.to_le_bytes());
                 }
             }
+        }
+        b.extend((blocked.len() as u32).to_le_bytes());
+        for p in blocked {
+            b.extend(p.a.to_le_bytes());
+            b.extend(p.b.to_le_bytes());
+            b.extend(p.db.to_le_bytes());
         }
         b.extend((send.len() as u32).to_le_bytes());
         for p in send {
@@ -153,11 +163,26 @@ impl Network for Ns3 {
         let n = r.u32()?;
         let mut out = Vec::with_capacity(n as usize);
         for _ in 0..n {
-            let (id, at, hops) = (r.u64()?, r.u64()?, r.u16()?);
+            let (id, at, to, hops) = (r.u64()?, r.u64()?, r.u16()?, r.u16()?);
             let relays = (0..hops).map(|_| r.u16()).collect::<Result<_>>()?;
-            out.push(Delivery { id, at, relays });
+            out.push(Delivery { id, at, to, relays });
         }
-        Ok(out)
+        let n = r.u32()?;
+        let mut lost = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let (id, [why], node) = (r.u64()?, r.take::<1>()?, r.u16()?);
+            let reason = match why {
+                1 => Reason::NoRoute,
+                2 => Reason::Looped,
+                3 => Reason::NoReply,
+                4 => Reason::QueueFull,
+                5 => Reason::TooOld,
+                6 => Reason::RadioOff,
+                _ => bail!("the ns-3 adapter gave unknown reason {why}"),
+            };
+            lost.push(Loss { id, reason, node });
+        }
+        Ok(Traffic { delivered: out, lost })
     }
 }
 

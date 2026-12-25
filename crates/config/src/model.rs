@@ -41,6 +41,10 @@ pub struct Scenario {
     #[serde(default)]
     pub link_policy: LinkPolicyCfg,
     #[serde(default)]
+    pub drone_messages: DroneMessages,
+    #[serde(default)]
+    pub world: WorldCfg,
+    #[serde(default)]
     pub events: Vec<Event>,
     #[serde(default)]
     pub record: RecordCfg,
@@ -261,9 +265,33 @@ pub enum Backend {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Routing {
+    /// Fewest hops, using ns-3's own OLSR.
     Olsr,
+    /// Fewest hops, using our copy of OLSR. Only for checking the copy.
+    Hops,
+    /// Fewest expected transmissions, so weak links are avoided.
+    Etx,
+    /// Like `etx`, but also avoids links whose ends are moving apart.
+    #[serde(rename = "etx_speed")]
+    EtxSpeed,
+    /// Uses the true link quality with no messages. Shows the most any routing could achieve.
+    #[serde(rename = "best_possible")]
+    BestPossible,
     /// No relaying: every packet must arrive in one hop.
     Direct,
+}
+
+impl Routing {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Routing::Olsr => "olsr",
+            Routing::Hops => "hops",
+            Routing::Etx => "etx",
+            Routing::EtxSpeed => "etx_speed",
+            Routing::BestPossible => "best_possible",
+            Routing::Direct => "direct",
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -282,11 +310,18 @@ pub enum Antenna {
 
 settings!(NetworkCfg {
     backend: Backend = Backend::Simple,
+    /// Radio settings for a kind of place: see `presets.rs`. Settings given here still win.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preset: Option<String> = None,
     simple: SimpleNet = SimpleNet::default(),
     routing: Routing = Routing::Olsr,
     /// Seconds between OLSR neighbour messages. Shorter reacts faster but uses more airtime.
     olsr_hello_s: f64 = 1.0,
     olsr_tc_s: f64 = 2.0,
+    /// How strongly `etx_speed` avoids links that are stretching.
+    speed_weight: f64 = 0.2,
+    /// Relays allowed before a packet is dropped. Lower values cut short any routing loops.
+    max_hops: u8 = 64,
     /// An ns-3 Wi-Fi rate name.
     wifi_rate: String = "ErpOfdmRate6Mbps".into(),
     frequency_mhz: f64 = 2437.0,
@@ -299,6 +334,8 @@ settings!(NetworkCfg {
     antenna: Antenna = Antenna::Dipole,
     /// Deepest extra loss each dipole can add, in dB. Reflections stop real ones reaching zero.
     antenna_null_db: f64 = 12.0,
+    /// Strength of the echo off flat ground, 0 (none) to 1 (like a mirror).
+    ground_reflection: f64 = 0.0,
     /// Other transmitters sharing the channel, spread around the site.
     interferers: Interferers = Interferers::default(),
 });
@@ -322,28 +359,94 @@ settings!(
         rate_kbps: f64 = 0.0,
         /// Packets beyond this distance are lost. 0 means unlimited.
         range_m: f64 = 0.0,
+        /// Packets are lost when terrain or buildings add more than this.
+        blocked_above_db: f64 = 15.0,
     }
 );
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum System {
+    /// Every setting below is used as it stands.
+    Custom,
+    Starlink,
+    Iridium,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Handover {
+    /// Keep a satellite until it is no longer usable.
+    Late,
+    /// Choose again at fixed times, as Starlink does.
+    Scheduled,
+}
+
 settings!(SatelliteCfg {
     enabled: bool = false,
-    /// A file of two-line orbit data, used instead of `constellation`.
+    /// `starlink` and `iridium` fill in the settings below; any you give still win.
+    system: System = System::Custom,
+    /// A file of orbit data (CelesTrak CSV, or older two-line sets), used instead of `constellation`.
     #[serde(skip_serializing_if = "Option::is_none")]
     orbits: Option<String> = None,
     constellation: Constellation = Constellation::default(),
-    /// Real-world date and time when the network starts (UTC).
+    /// Real-world date and time when the network starts (UTC), or "orbits" for the time the
+    /// orbit file describes.
     start_utc: String = "2026-12-24T12:00:00Z".into(),
     min_elevation_deg: f64 = 25.0,
     /// Latitude and longitude of the satellite operator's ground gateway.
     gateway: [f64; 2] = [-33.9, 150.9],
-    /// Fixed delay from gateway to our ground station, plus equipment time.
+    /// Satellites pass traffic to each other, so drone and gateway need not see the same one.
+    cross_links: bool = false,
+    /// Fixed delay from gateway to our ground station, plus equipment time. One way.
     processing_ms: f64 = 15.0,
-    /// Data rate per drone in each direction.
+    /// Typical extra random delay per packet.
+    jitter_ms: f64 = 0.0,
+    /// Data rate per drone, from the drone.
+    #[serde(alias = "up_kbps")]
     rate_kbps: f64 = 1000.0,
+    /// Data rate per drone, to the drone. 0 means the same as `rate_kbps`.
+    down_kbps: f64 = 0.0,
     loss: f64 = 0.001,
+    handover: Handover = Handover::Late,
     /// Service gap when changing satellite.
     handover_ms: f64 = 50.0,
+    /// For scheduled handover: how often satellites are chosen, and the first moment past
+    /// each minute.
+    schedule_s: f64 = 15.0,
+    schedule_offset_s: f64 = 12.0,
+    /// Delay is raised by up to `spike_ms` for this long after and before each change.
+    spike_after_ms: f64 = 0.0,
+    spike_before_ms: f64 = 0.0,
+    spike_ms: f64 = 0.0,
+    /// Average time between changes of beam within one satellite. 0 for none.
+    beam_change_s: f64 = 0.0,
+    /// Average time between longer outages, and their typical length. 0 for none.
+    outage_every_s: f64 = 0.0,
+    outage_s: f64 = 30.0,
+    congestion: Congestion = Congestion::default(),
+    /// Rainfall in mm per hour. 5 is moderate, 25 heavy. Weakens high-frequency systems.
+    rain_mm_h: f64 = 0.0,
+    /// Radio frequency to the drone, which decides how much rain matters.
+    frequency_ghz: f64 = 12.0,
 });
+
+settings!(
+    /// Capacity shared by our drones and everyone else nearby. This is an informed estimate:
+    /// operators do not publish how they share it.
+    Congestion {
+        /// Total for the area in each direction. 0 means unlimited.
+        capacity_kbps: f64 = 0.0,
+        /// Share used by other people at the busiest time, 0 to 1.
+        background_load: f64 = 0.0,
+        /// Follow the time of day at the site: busiest at 20:00, quietest at 04:00.
+        daily_pattern: bool = false,
+        /// How much the load wanders, as a standard deviation.
+        variation: f64 = 0.0,
+        /// Data that can wait per direction before packets are dropped.
+        queue_kb: f64 = 64.0,
+    }
+);
 
 settings!(
     /// An evenly spread set of circular orbits (a Walker delta pattern).
@@ -353,8 +456,105 @@ settings!(
         planes: u32 = 72,
         satellites_per_plane: u32 = 22,
         phasing: u32 = 17,
+        /// Planes spread over half a turn, so that satellites travel north on one side of the
+        /// Earth and south on the other. Iridium does this.
+        polar: bool = false,
     }
 );
+
+settings!(
+    /// Messages between drones.
+    DroneMessages {
+        /// How often each drone tells its neighbours where it is. 0 for never.
+        position_hz: f64 = 0.0,
+        follow: Vec<Follow> = vec![],
+        direct: Vec<Direct> = vec![],
+    }
+);
+
+/// One drone keeps station on another, using only the positions it hears.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Follow {
+    pub drone: u16,
+    pub leader: u16,
+    #[serde(default = "follow_distance")]
+    pub distance_m: f64,
+    /// Direction from leader to follower, in degrees clockwise from north.
+    #[serde(default = "south")]
+    pub bearing_deg: f64,
+    /// Height above the leader.
+    #[serde(default)]
+    pub above_m: f64,
+}
+fn follow_distance() -> f64 {
+    15.0
+}
+fn south() -> f64 {
+    180.0
+}
+
+/// Regular messages from one drone to another, over as many relays as needed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Direct {
+    pub from: u16,
+    pub to: u16,
+    #[serde(default = "every_second")]
+    pub every_s: f64,
+    #[serde(default = "message_bytes")]
+    pub bytes: u16,
+    #[serde(default)]
+    pub start_s: f64,
+}
+fn every_second() -> f64 {
+    1.0
+}
+fn message_bytes() -> u16 {
+    100
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnCrash {
+    /// Record it and end the run.
+    EndRun,
+    /// Record it; that drone stays where it hit and the others carry on.
+    StopDrone,
+}
+
+settings!(
+    /// Terrain and buildings. With none given, the world is flat and empty.
+    WorldCfg {
+        /// Ground heights: a .tif, .hgt or .asc file in latitude and longitude.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        terrain: Option<String> = None,
+        /// Building outlines as GeoJSON, with a `height` or `building:levels` for each.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        buildings: Option<String> = None,
+        /// Hand-made buildings.
+        boxes: Vec<BuildingBox> = vec![],
+        /// Height for buildings in the file that do not give one.
+        default_height_m: f64 = 6.0,
+        /// Loss for each outside wall a signal passes through.
+        wall_loss_db: f64 = 20.0,
+        /// A pair's obstruction is worked out again after either has moved this far.
+        update_m: f64 = 1.0,
+        on_crash: OnCrash = OnCrash::StopDrone,
+    }
+);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildingBox {
+    /// Metres north and east of the site.
+    pub centre: [f64; 2],
+    /// Length north to south and width east to west, before turning.
+    pub size: [f64; 2],
+    pub height_m: f64,
+    #[serde(default)]
+    pub turn_deg: f64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -368,6 +568,9 @@ pub enum PolicyKind {
 settings!(LinkPolicyCfg {
     kind: PolicyKind = PolicyKind::MeshFirst,
     failover_after_s: f64 = 3.0,
+    /// Also leave the mesh when fewer than this share of test packets arrive over that time. A
+    /// link that is only just alive can otherwise starve a drone of heartbeats.
+    failover_below: f64 = 0.5,
     return_after_s: f64 = 10.0,
     /// How often each end tests the mesh with a small packet.
     probe_every_s: f64 = 0.5,
@@ -485,13 +688,28 @@ impl Scenario {
         need(chance(sat.loss), "satellite.loss: use 0 to 1".into());
         need(sat.rate_kbps > 0.0, "satellite.rate_kbps: must be above 0".into());
         need((0.0..90.0).contains(&sat.min_elevation_deg), "satellite.min_elevation_deg: use 0 to 90".into());
-        need(chrono::DateTime::parse_from_rfc3339(&sat.start_utc).is_ok(), "satellite.start_utc: write it like 2026-12-24T12:00:00Z".into());
+        need(
+            chrono::DateTime::parse_from_rfc3339(&sat.start_utc).is_ok() || (sat.start_utc == "orbits" && sat.orbits.is_some()),
+            "satellite.start_utc: write it like 2026-12-24T12:00:00Z, or \"orbits\" when `orbits` names a file".into(),
+        );
+        need(sat.schedule_s >= 1.0, "satellite.schedule_s: must be 1 or more".into());
+        need(
+            [sat.processing_ms, sat.jitter_ms, sat.down_kbps, sat.handover_ms, sat.spike_ms, sat.spike_after_ms, sat.spike_before_ms, sat.beam_change_s, sat.outage_every_s, sat.outage_s, sat.rain_mm_h]
+                .iter()
+                .all(|&x| x >= 0.0),
+            "satellite: times, rates and rain must be 0 or more".into(),
+        );
+        need((1.0..=50.0).contains(&sat.frequency_ghz), "satellite.frequency_ghz: use 1 to 50".into());
+        let g = &sat.congestion;
+        need(chance(g.background_load), "satellite.congestion.background_load: use 0 to 1".into());
+        need(g.capacity_kbps >= 0.0 && g.variation >= 0.0 && g.queue_kb > 0.0, "satellite.congestion: check capacity, variation and queue".into());
         let c = &sat.constellation;
         need(c.planes > 0 && c.satellites_per_plane > 0 && (200.0..=36_000.0).contains(&c.altitude_km), "satellite.constellation: check planes, satellites and altitude (200 to 36000 km)".into());
 
         let l = &self.link_policy;
         need(l.probe_every_s >= 0.05, "link_policy.probe_every_s: must be 0.05 or more".into());
         need(l.failover_after_s >= l.probe_every_s * 2.0, "link_policy.failover_after_s: must be at least two probe intervals".into());
+        need((0.0..=1.0).contains(&l.failover_below), "link_policy.failover_below: use 0 to 1".into());
         need(l.return_after_s >= 0.0, "link_policy.return_after_s: must be 0 or more".into());
         need(
             self.satellite.enabled || !matches!(l.kind, PolicyKind::SatelliteOnly | PolicyKind::Both),
@@ -501,6 +719,35 @@ impl Scenario {
             need(e.at_s >= 0.0, format!("events.{i}.at_s: must be 0 or more"));
             need(e.node.is_none_or(|x| (x as usize) <= n), format!("events.{i}.node: there are only {n} drones"));
         }
+        need((0.0..=1.0).contains(&net.ground_reflection), "network.ground_reflection: use 0 to 1".into());
+        need(net.max_hops >= 1, "network.max_hops: must be 1 or more".into());
+        need(net.speed_weight >= 0.0, "network.speed_weight: must be 0 or more".into());
+
+        let m = &self.drone_messages;
+        need((0.0..=50.0).contains(&m.position_hz), "drone_messages.position_hz: use 0 to 50".into());
+        need(m.follow.is_empty() || m.position_hz >= 1.0, "drone_messages.position_hz: following needs at least 1".into());
+        let is_drone = |x: u16| x >= 1 && x as usize <= n;
+        let kinds: Vec<VehicleKind> = self.vehicles.iter().flat_map(|v| std::iter::repeat_n(v.kind, v.count)).collect();
+        for (i, f) in m.follow.iter().enumerate() {
+            let at = format!("drone_messages.follow.{i}");
+            need(is_drone(f.drone) && is_drone(f.leader) && f.drone != f.leader, format!("{at}: give two different drones from 1 to {n}"));
+            need(
+                !is_drone(f.drone) || kinds[f.drone as usize - 1] == VehicleKind::ArduCopter,
+                format!("{at}: drone {} must be an `arducopter`", f.drone),
+            );
+            need(m.follow.iter().filter(|g| g.drone == f.drone).count() == 1, format!("{at}: drone {} has two leaders", f.drone));
+            need(!m.follow.iter().any(|g| g.drone == f.leader), format!("{at}: drone {} is itself following; follow its leader instead", f.leader));
+            need(f.distance_m >= 2.0, format!("{at}.distance_m: must be 2 or more"));
+        }
+        for (i, d) in m.direct.iter().enumerate() {
+            let at = format!("drone_messages.direct.{i}");
+            need(is_drone(d.from) && is_drone(d.to) && d.from != d.to, format!("{at}: give two different drones from 1 to {n}"));
+            need(d.every_s >= 0.01 && (16..=1400).contains(&d.bytes), format!("{at}: use every_s of 0.01 or more, and 16 to 1400 bytes"));
+        }
+        for (i, b) in self.world.boxes.iter().enumerate() {
+            need(b.size[0] > 0.0 && b.size[1] > 0.0 && b.height_m > 0.0, format!("world.boxes.{i}: size and height must be above 0"));
+        }
+        need(self.world.update_m > 0.0 && self.world.wall_loss_db >= 0.0, "world: update_m must be above 0 and wall_loss_db 0 or more".into());
         need(self.record.trajectory_hz > 0.0, "record.trajectory_hz: must be above 0".into());
         p
     }

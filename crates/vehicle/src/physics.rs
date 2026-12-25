@@ -25,6 +25,8 @@ pub struct Quad {
     pub amps: f64,
     pub used_ah: f64,
     pub on_ground: bool,
+    /// Has hit something. It stays put with its motors dead.
+    pub crashed: bool,
     /// What the accelerometer and gyroscope read, noise included.
     pub accel_reading: Vec3,
     pub gyro_reading: Vec3,
@@ -46,13 +48,22 @@ impl Quad {
             amps: 0.0,
             used_ah: 0.0,
             on_ground: true,
+            crashed: false,
             accel_reading: v3(0.0, 0.0, -G),
             gyro_reading: Vec3::ZERO,
             a,
         }
     }
 
-    pub fn step(&mut self, pwm: &[u16; 4], wind: Vec3, dt: f64) {
+    /// `ground` is the "down" position of the ground beneath the drone.
+    pub fn step(&mut self, pwm: &[u16; 4], wind: Vec3, ground: f64, dt: f64) {
+        if self.crashed {
+            self.thrust = [0.0; 4];
+            self.vel = Vec3::ZERO;
+            self.rate = Vec3::ZERO;
+            self.read_sensors(self.att.rotate_inverse(v3(0.0, 0.0, -G)));
+            return;
+        }
         let a = &self.a;
         // Thrust falls with the square of battery voltage.
         let sag = (self.volts / a.battery_full_v).powi(2);
@@ -97,12 +108,12 @@ impl Quad {
         let felt = (v3(0.0, 0.0, -total) + drag) * (1.0 / a.mass_kg);
         let accel = self.att.rotate(felt) + v3(0.0, 0.0, G);
 
-        let resting = self.pos.z >= 0.0 && accel.z >= 0.0;
+        let resting = self.pos.z >= ground && accel.z >= 0.0;
         if resting {
             // Sitting on level ground: held still and upright, keeping its heading.
             let (_, _, yaw) = self.att.euler();
             self.att = Quat::from_euler(0.0, 0.0, yaw);
-            self.pos.z = 0.0;
+            self.pos.z = ground;
             self.vel = Vec3::ZERO;
             self.rate = Vec3::ZERO;
             self.read_sensors(v3(0.0, 0.0, -G));
@@ -111,8 +122,8 @@ impl Quad {
             self.att = self.att.integrate(self.rate, dt);
             self.vel += accel * dt;
             self.pos += self.vel * dt;
-            if self.pos.z > 0.0 {
-                self.pos.z = 0.0;
+            if self.pos.z > ground {
+                self.pos.z = ground;
                 self.vel = v3(0.0, 0.0, self.vel.z.min(0.0));
             }
             self.read_sensors(felt);
@@ -175,7 +186,7 @@ mod tests {
         q.pos.z = -50.0;
         q.thrust = [3.0 * G / 4.0; 4];
         for _ in 0..1000 {
-            q.step(&[pwm(0.39); 4], Vec3::ZERO, 0.001);
+            q.step(&[pwm(0.39); 4], Vec3::ZERO, 0.0, 0.001);
         }
         assert!(q.vel.z.abs() < 0.05, "{:?}", q.vel);
     }
@@ -184,7 +195,7 @@ mod tests {
         let mut q = Quad::new(calm(), 1, 1);
         q.pos.z = -500.0;
         for _ in 0..500 {
-            q.step(&[1000; 4], Vec3::ZERO, 0.001);
+            q.step(&[1000; 4], Vec3::ZERO, 0.0, 0.001);
         }
         assert!((q.vel.z - G * 0.5).abs() < 0.1);
         assert!(q.accel_reading.norm() < 0.6);
@@ -196,7 +207,7 @@ mod tests {
             let mut q = Quad::new(calm(), 1, 1);
             q.pos.z = -100.0;
             for _ in 0..50 {
-                q.step(&p.map(pwm), Vec3::ZERO, 0.001);
+                q.step(&p.map(pwm), Vec3::ZERO, 0.0, 0.001);
             }
             q.rate
         };
@@ -210,10 +221,24 @@ mod tests {
     fn rests_on_the_ground() {
         let mut q = Quad::new(calm(), 1, 1);
         for _ in 0..100 {
-            q.step(&[1000; 4], v3(5.0, 0.0, 0.0), 0.001);
+            q.step(&[1000; 4], v3(5.0, 0.0, 0.0), 0.0, 0.001);
         }
         assert_eq!(q.pos, Vec3::ZERO);
         assert!((q.accel_reading.z + G).abs() < 1e-9);
+    }
+    #[test]
+    fn stands_on_a_hill_and_stops_when_it_crashes() {
+        let mut q = Quad::new(calm(), 1, 1);
+        q.pos.z = -12.0;
+        for _ in 0..3000 {
+            q.step(&[1000; 4], Vec3::ZERO, -10.0, 0.001);
+        }
+        assert!(q.pos.z == -10.0 && q.on_ground);
+        q.crashed = true;
+        for _ in 0..1000 {
+            q.step(&[1900; 4], Vec3::ZERO, -10.0, 0.001);
+        }
+        assert_eq!(q.pos.z, -10.0);
     }
     #[test]
     fn drifts_towards_wind_speed() {
@@ -221,7 +246,7 @@ mod tests {
         q.pos.z = -1000.0;
         q.thrust = [3.0 * G / 4.0; 4];
         for _ in 0..60_000 {
-            q.step(&[pwm(0.39); 4], v3(4.0, 0.0, 0.0), 0.001);
+            q.step(&[pwm(0.39); 4], v3(4.0, 0.0, 0.0), 0.0, 0.001);
         }
         assert!((q.vel.x - 4.0).abs() < 0.3, "{:?}", q.vel);
     }

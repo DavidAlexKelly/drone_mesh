@@ -13,9 +13,10 @@ pub struct Mission {
 }
 
 /// Waypoints relative to the site (north, east, down), with waiting times.
+/// Heights in a scenario are above the drone's own starting point.
 pub fn waypoints(g: &VehicleGroup, start: Vec3) -> Vec<(Vec3, f64)> {
     let from = if g.route_from == RouteFrom::Start { start } else { Vec3::ZERO };
-    g.route.iter().map(|w| (v3(from.x + w[0], from.y + w[1], -w[2]), w.get(3).copied().unwrap_or(0.0))).collect()
+    g.route.iter().map(|w| (v3(from.x + w[0], from.y + w[1], start.z - w[2]), w.get(3).copied().unwrap_or(0.0))).collect()
 }
 
 fn item(command: u16, frame: u8, params: [f32; 4], at: Geo, alt: f64) -> MissionItem {
@@ -28,20 +29,32 @@ pub fn from_route(g: &VehicleGroup, site: Geo, start: Vec3) -> Mission {
     let nowhere = Geo { lat_deg: 0.0, lon_deg: 0.0, alt_m: 0.0 };
     let mut items = vec![
         item(mav::CMD_WAYPOINT, 0, [0.0; 4], home, home.alt_m),
-        item(mav::CMD_TAKEOFF, 3, [0.0; 4], home, -way[0].0.z),
+        item(mav::CMD_TAKEOFF, 3, [0.0; 4], home, start.z - way[0].0.z),
         item(mav::CMD_CHANGE_SPEED, 3, [1.0, g.speed_ms as f32, -1.0, 0.0], nowhere, 0.0),
     ];
     for (p, wait) in &way {
-        items.push(item(mav::CMD_WAYPOINT, 3, [*wait as f32, 0.0, 0.0, 0.0], site.offset(*p), -p.z));
+        items.push(item(mav::CMD_WAYPOINT, 3, [*wait as f32, 0.0, 0.0, 0.0], site.offset(*p), start.z - p.z));
     }
     let last_waypoint = items.len() as u16 - 1;
     let end = way.last().unwrap().0;
     items.push(match g.finish {
         Finish::Rtl => item(mav::CMD_RTL, 3, [0.0; 4], nowhere, 0.0),
         Finish::Land => item(mav::CMD_LAND, 3, [0.0; 4], site.offset(end), 0.0),
-        Finish::Hold => item(mav::CMD_LOITER, 3, [0.0; 4], site.offset(end), -end.z),
+        Finish::Hold => item(mav::CMD_LOITER, 3, [0.0; 4], site.offset(end), start.z - end.z),
     });
     Mission { items, last_waypoint }
+}
+
+/// A follower only takes off and waits. The ground station then switches it to Follow.
+pub fn for_follower(g: &VehicleGroup, site: Geo, start: Vec3) -> Mission {
+    let height = g.route.first().map_or(10.0, |w| w[2]);
+    let home = site.offset(start);
+    let items = vec![
+        item(mav::CMD_WAYPOINT, 0, [0.0; 4], home, home.alt_m),
+        item(mav::CMD_TAKEOFF, 3, [0.0; 4], home, height),
+        item(mav::CMD_LOITER, 3, [0.0; 4], home, height),
+    ];
+    Mission { items, last_waypoint: u16::MAX }
 }
 
 /// Reads the text format that QGroundControl and Mission Planner export.

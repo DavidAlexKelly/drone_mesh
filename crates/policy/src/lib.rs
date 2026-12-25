@@ -10,6 +10,7 @@ pub fn build(c: &LinkPolicyCfg) -> Box<dyn LinkPolicy> {
         PolicyKind::MeshFirst => Box::new(MeshFirst {
             failover_after: from_secs(c.failover_after_s),
             return_after: from_secs(c.return_after_s),
+            below: c.failover_below,
             fresh: from_secs(c.probe_every_s * 2.5),
         }),
         PolicyKind::MeshOnly => Box::new(Always(Route::Mesh)),
@@ -22,6 +23,7 @@ pub fn build(c: &LinkPolicyCfg) -> Box<dyn LinkPolicy> {
 struct MeshFirst {
     failover_after: Time,
     return_after: Time,
+    below: f64,
     fresh: Time,
 }
 
@@ -33,14 +35,16 @@ impl LinkPolicy for MeshFirst {
         let quiet = s.now.saturating_sub(s.mesh_last_heard);
         match s.current {
             Route::Satellite => {
-                let steady = quiet <= self.fresh && s.now.saturating_sub(s.mesh_steady_since) >= self.return_after;
+                // Asking for more than when leaving stops it switching back and forth.
+                let strong = s.mesh_share >= (1.0 + self.below) / 2.0;
+                let steady = strong && quiet <= self.fresh && s.now.saturating_sub(s.mesh_steady_since) >= self.return_after;
                 if steady || (!s.satellite_available && quiet <= self.fresh) {
                     Route::Mesh
                 } else {
                     Route::Satellite
                 }
             }
-            _ if quiet >= self.failover_after && s.satellite_available => Route::Satellite,
+            _ if (quiet >= self.failover_after || s.mesh_share < self.below) && s.satellite_available => Route::Satellite,
             _ => Route::Mesh,
         }
     }
@@ -66,7 +70,15 @@ mod tests {
             mesh_last_heard: from_secs(heard),
             mesh_steady_since: from_secs(since),
             satellite_available: sat,
+            mesh_share: 1.0,
         }
+    }
+    #[test]
+    fn mesh_first_leaves_a_link_that_is_barely_alive() {
+        let mut p = build(&LinkPolicyCfg::default());
+        let weak = LinkObservation { mesh_share: 0.3, ..see(12.0, Route::Mesh, 11.9, 0.0, true) };
+        assert_eq!(p.choose(&weak), Route::Satellite);
+        assert_eq!(p.choose(&LinkObservation { satellite_available: false, ..weak }), Route::Mesh);
     }
     #[test]
     fn mesh_first_waits_both_ways() {

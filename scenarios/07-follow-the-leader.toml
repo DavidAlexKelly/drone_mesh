@@ -1,0 +1,23 @@
+# Drone 2 keeps 15 m behind drone 1, using only the positions it hears over the mesh.
+# Try losing some:  --set network.backend=simple --set network.simple.loss=0.5
+schema = 1
+name = "follow-the-leader"
+seed = 1
+duration_s = 240
+
+[[vehicles]]
+kind = "arducopter"
+count = 2
+formation = { type = "line", spacing_m = 15, direction_deg = 180 }
+route = [[0, 0, 25, 15], [120, 0, 25], [120, 80, 25], [20, 80, 25]]
+speed_ms = 6
+
+[drone_messages]
+position_hz = 5
+follow = [{ drone = 2, leader = 1, distance_m = 15, bearing_deg = 180 }]
+
+[network]
+backend = "ns3"
+routing = "etx"
+preset = "open_field"
+max_hops = 12

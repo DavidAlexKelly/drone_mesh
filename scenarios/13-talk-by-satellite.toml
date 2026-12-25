@@ -1,0 +1,29 @@
+# Two groups too far apart for radio. Drones 1 and 2 talk by mesh; 1 and 3 go by satellite,
+# through the ground station's gateway.
+schema = 1
+name = "talk-by-satellite"
+seed = 1
+duration_s = 60
+stop_when_landed = false
+
+[[vehicles]]
+kind = "path"
+formation = { type = "list", positions = [[0, 0], [80, 0], [3000, 0]] }
+count = 3
+route_from = "start"
+route = [[0, 40, 40], [0, 0, 40], [0, 40, 40], [0, 0, 40]]
+
+[drone_messages]
+direct = [
+  { from = 1, to = 2, every_s = 0.5, bytes = 100 },
+  { from = 1, to = 3, every_s = 0.5, bytes = 100 },
+]
+
+[network]
+backend = "ns3"
+routing = "etx"
+preset = "open_field"
+
+[satellite]
+enabled = true
+system = "starlink"

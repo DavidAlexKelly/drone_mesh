@@ -1,0 +1,32 @@
+# Drone 1 leads four others in a V. Drones 4 and 5 also exchange regular direct messages.
+schema = 1
+name = "formation"
+seed = 1
+duration_s = 240
+
+[[vehicles]]
+kind = "arducopter"
+count = 5
+formation = { type = "list", positions = [[0, 0], [-12, -12], [-12, 12], [-24, -24], [-24, 24]] }
+route = [[0, 0, 30, 15], [150, 0, 30], [150, 100, 30], [30, 100, 30]]
+speed_ms = 6
+
+[drone_messages]
+position_hz = 5
+follow = [
+    { drone = 2, leader = 1, distance_m = 17, bearing_deg = 225 },
+    { drone = 3, leader = 1, distance_m = 17, bearing_deg = 135 },
+    { drone = 4, leader = 1, distance_m = 34, bearing_deg = 225 },
+    { drone = 5, leader = 1, distance_m = 34, bearing_deg = 135 },
+]
+direct = [{ from = 4, to = 5, every_s = 0.5, bytes = 200 }]
+
+[wind]
+speed_ms = 3
+gust_ms = 0.7
+
+[network]
+backend = "ns3"
+routing = "etx"
+preset = "open_field"
+max_hops = 12

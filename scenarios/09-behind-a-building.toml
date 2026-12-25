@@ -1,0 +1,32 @@
+# Drone 1 goes behind a wide building and loses its link. Drone 2 hovers above the roof and relays.
+# Remove the relay with:  --set vehicles.1.count=0
+schema = 1
+name = "behind-a-building"
+seed = 1
+duration_s = 150
+stop_when_landed = false
+
+[ground]
+position = [-40, 0]
+
+[[vehicles]]
+kind = "arducopter"
+formation = { type = "list", positions = [[0, 90]] }
+route_from = "site"
+route = [[0, 90, 15], [130, 90, 15], [130, 0, 15, 200]]
+gcs_failsafe = "off"
+
+[[vehicles]]
+kind = "arducopter"
+route_from = "site"
+route = [[0, 0, 65], [60, 0, 65, 200]]
+gcs_failsafe = "off"
+
+[world]
+boxes = [{ centre = [60, 0], size = [20, 120], height_m = 40 }]
+
+[network]
+backend = "ns3"
+routing = "etx"
+preset = "open_field"
+max_hops = 12

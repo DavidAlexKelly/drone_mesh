@@ -1,3 +1,5 @@
+mod orbits;
+
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use dm_config::{Backend, Paths, VehicleKind};
@@ -66,6 +68,20 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Download current orbit data from CelesTrak
+    Orbits {
+        #[command(subcommand)]
+        action: OrbitCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum OrbitCmd {
+    /// Save the latest orbits in orbits/<system>.csv
+    Fetch {
+        #[arg(value_parser = ["starlink", "iridium"])]
+        system: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -119,6 +135,7 @@ fn real_main() -> Result<()> {
                 }
             }
         }
+        Cmd::Orbits { action: OrbitCmd::Fetch { system } } => orbits::fetch(&system)?,
         Cmd::Sweep { source, vary, seeds, jobs, out } => sweep(source, vary, &seeds, jobs, out)?,
     }
     Ok(())
@@ -134,18 +151,33 @@ fn print(s: &Summary, out: &Path) {
             "  {:<21} {} packets, {} delivered, median {}, 95% within {}, {} relayed",
             format!("{}{}", name[..1].to_uppercase(), &name[1..]),
             l.sent,
-            pct(l.delivered_share),
+            pct(l.delivered_share_settled.or(l.delivered_share)),
             n(l.latency_ms_median, " ms"),
             n(l.latency_ms_p95, " ms"),
             pct(l.relayed_share)
         );
+    }
+    let mut why: Vec<(&String, &u64)> = s.links.values().flat_map(|l| &l.lost_because).collect();
+    why.sort_by(|a, b| b.1.cmp(a.1));
+    if !why.is_empty() {
+        let list: Vec<String> = why.iter().take(4).map(|(k, v)| format!("{v} {}", k.replace('_', " "))).collect();
+        println!("  Losses                {}", list.join(", "));
+    }
+    if let Some(p) = &s.position_sharing {
+        println!("  Shared positions      {} broadcasts, typically {} old", p.broadcasts, n(p.age_s_mean, " s"));
+    }
+    for f in &s.following {
+        println!("  Drone {} following     {} from its place on average, {} at worst", f.drone, n(f.error_m_mean, " m"), n(f.error_m_max, " m"));
+    }
+    for d in s.drones.iter().filter(|d| d.crashed) {
+        println!("  Drone {} crashed       at {:.1} s", d.id, d.finished_at_s.unwrap_or_default());
     }
     println!("  Command round trip    mean {}, 95% within {}", n(s.round_trips.mean_ms, " ms"), n(s.round_trips.p95_ms, " ms"));
     println!("  Link switches         {} to satellite, {} to mesh", s.switches_to_satellite, s.switches_to_mesh);
     let w = &s.wall_time;
     println!(
         "  Speed                 {:.1}x real time (drones {:.0} s, network {:.0} s, other {:.0} s, preparation {:.0} s)",
-        w.times_real_time, w.vehicles_s, w.network_s, w.satellite_s + w.other_s, w.preparation_s
+        w.times_real_time, w.vehicles_s, w.network_s, w.satellite_s + w.world_s + w.other_s, w.preparation_s
     );
     println!("  Results               {}", out.display());
 }
@@ -237,7 +269,7 @@ fn sweep(source: Source, vary: Vec<String>, seeds: &str, jobs: Option<usize>, ou
     let mut csv = std::fs::File::create(out.join("sweep.csv"))?;
     writeln!(
         csv,
-        "run,seed,{}drones,completed,simulated_s,mesh_delivered,mesh_median_ms,mesh_relayed,satellite_sent,satellite_delivered,round_trip_ms,to_satellite,to_mesh,times_real_time",
+        "run,seed,{}drones,completed,simulated_s,mesh_delivered,mesh_delivered_settled,mesh_median_ms,mesh_p95_ms,mesh_relayed,satellite_sent,satellite_delivered,round_trip_ms,to_satellite,to_mesh,loop_packets,longest_loop_s,position_age_s,times_real_time",
         names.iter().map(|n| format!("{n},")).collect::<String>()
     )?;
     let exe = std::env::current_exe()?;
@@ -288,13 +320,18 @@ fn sweep(source: Source, vary: Vec<String>, seeds: &str, jobs: Option<usize>, ou
             "/drones_completed",
             "/simulated_s",
             "/links/mesh/delivered_share",
+            "/links/mesh/delivered_share_settled",
             "/links/mesh/latency_ms_median",
+            "/links/mesh/latency_ms_p95",
             "/links/mesh/relayed_share",
             "/links/satellite/sent",
             "/links/satellite/delivered_share",
             "/round_trips/mean_ms",
             "/switches_to_satellite",
             "/switches_to_mesh",
+            "/loops/packets",
+            "/loops/longest_s",
+            "/position_sharing/age_s_mean",
             "/wall_time/times_real_time",
         ] {
             line += &format!(",{}", cell(p));

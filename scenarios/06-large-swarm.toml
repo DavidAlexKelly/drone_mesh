@@ -13,3 +13,4 @@ route = [[100, 0, 30], [100, 100, 30]]
 [network]
 backend = "ns3"
 loss_exponent = 2.5
+routing = "etx"  # the default is "olsr", which loses far more here. Also: etx_speed, best_possible
