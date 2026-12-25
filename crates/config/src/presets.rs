@@ -7,6 +7,10 @@ const RADIO: &[(&str, &str)] = &[
     // Exponent from Wi-Fi flights over a suburban campus with trees, out to 900 m, drone and
     // tower at the same height: https://arxiv.org/pdf/2003.13499
     ("open_field", "loss_exponent = 2.118\nfading = \"nakagami\"\nnakagami_m = 3.0"),
+    // For radios with small built-in antennas, checked against 7 groups of real drone flights over
+    // open ground, 10 to 270 m. See measurements/README.md. The large spread includes the effect of
+    // which way the drone faces.
+    ("open_field_built_in", "loss_exponent = 2.118\nantenna = \"isotropic\"\nfading = \"nakagami\"\nnakagami_m = 1.2"),
     // Assumptions, not measurements.
     ("suburban", "loss_exponent = 2.5\nfading = \"nakagami\"\nnakagami_m = 2.0"),
     ("urban", "loss_exponent = 2.8\nfading = \"nakagami\"\nnakagami_m = 1.5"),

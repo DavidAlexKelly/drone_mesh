@@ -52,21 +52,86 @@ def decades(rows):
     return [10 * math.log10(r.distance) for r in rows]
 
 
-def fit(rows, mhz):
+def log_tail(z):
+    """Log of the chance that a normal value is above z."""
+    return math.log(0.5 * math.erfc(z / math.sqrt(2))) if z < 30 else -z * z / 2 - math.log(z * math.sqrt(math.tau))
+
+
+def smallest(f, start, steps):
+    """Nelder-Mead: the lowest point of f near start."""
+    pts = [start] + [[v + (s if i == k else 0) for i, v in enumerate(start)] for k, s in enumerate(steps)]
+    pts = sorted((f(p), p) for p in pts)
+    for _ in range(400):
+        if pts[-1][0] - pts[0][0] < 1e-7:
+            break
+        mid = [st.fmean(p[i] for _, p in pts[:-1]) for i in range(len(start))]
+        go = lambda t: (lambda p: (f(p), p))([m + t * (m - w) for m, w in zip(mid, pts[-1][1])])
+        new = go(1)
+        if new[0] < pts[0][0]:
+            new = min(new, go(2))
+        elif new[0] >= pts[-2][0]:
+            new = min(new, go(-0.5))
+        if new[0] < pts[-1][0]:
+            pts[-1] = new
+        else:
+            pts = [pts[0]] + [(lambda q: (f(q), q))([(a + b) / 2 for a, b in zip(p, pts[0][1])]) for _, p in pts[1:]]
+        pts.sort()
+    return pts[0]
+
+
+def fit_one(rows, mhz, rods, ground, weakest, exponent=None):
+    """The best offset, spread and (unless given) exponent. With `weakest`, allows for packets that
+    were too weak to arrive: each reading is judged against what could have been received."""
+    ten = decades(rows)
+    y = [r.dbm + l - 2 * d for r, l, d in zip(rows, losses(rows, mhz, 2.0, rods, ground), ten)]  # all but distance and offset
+    if exponent is None:
+        offset, slope = line_fit(ten, y)
+    else:
+        slope = -exponent
+        offset = st.fmean(v - slope * d for v, d in zip(y, ten))
+    spread = st.pstdev(v - offset - slope * d for v, d in zip(y, ten))
+    score = math.log(spread)
+    if weakest is not None:
+        cut = [weakest + v - r.dbm for v, r in zip(y, rows)]
+
+        def f(p):
+            at = p[0] - offset_scale * (p[2] if exponent is None else -exponent)
+            n = p[2] if exponent is None else -exponent
+            size = math.exp(p[1])
+            t = 0.0
+            for v, d, c in zip(y, ten, cut):
+                m = at + n * d
+                t += ((v - m) / size) ** 2 / 2 + p[1] + log_tail((c - m) / size)
+            return t / len(y)
+
+        offset_scale = st.fmean(ten)  # keeps the offset and exponent independent, which helps the search
+        start = [offset + slope * offset_scale, math.log(spread)] + ([slope] if exponent is None else [])
+        score, p = smallest(f, start, [-2, 0.2, -0.5][: len(start)])
+        slope = p[2] if exponent is None else -exponent
+        offset, spread = p[0] - offset_scale * slope, math.exp(p[1])
+    return dict(exponent=-slope, offset=offset, rods=rods, ground=ground, spread=spread, score=score, weakest=weakest)
+
+
+def fit(rows, mhz, weakest=None):
     """The best exponent, fixed offset, antenna choice and ground reflection for these rows."""
     best = None
     for rods in (True, False):
         for ground in (0.0, 0.3, 0.6, 0.9):
-            fixed = [l - 2 * d for l, d in zip(losses(rows, mhz, 2.0, rods, ground), decades(rows))]
-            offset, slope = line_fit(decades(rows), [r.dbm + f for r, f in zip(rows, fixed)])
-            spread = st.pstdev(r.dbm - (offset + slope * d - f) for r, f, d in zip(rows, fixed, decades(rows)))
-            if best is None or spread < best["spread"] - 0.05:  # prefer the simpler, earlier choice
-                best = dict(exponent=-slope, offset=offset, rods=rods, ground=ground, spread=spread)
+            m = fit_one(rows, mhz, rods, ground, weakest)
+            if best is None or m["score"] < best["score"] - 0.01:  # prefer the simpler, earlier choice
+                best = m
     return best
 
 
 def errors(rows, mhz, m):
-    return [m["offset"] - l - r.dbm for l, r in zip(losses(rows, mhz, m["exponent"], m["rods"], m["ground"]), rows)]
+    out = []
+    for l, r in zip(losses(rows, mhz, m["exponent"], m["rods"], m["ground"]), rows):
+        x = m["offset"] - l
+        if m["weakest"] is not None:  # the average of what gets through is above the true average
+            z = (m["weakest"] - x) / m["spread"]
+            x += m["spread"] * math.exp(-z * z / 2 - math.log(math.sqrt(math.tau)) - log_tail(z))
+        out.append(x - r.dbm)
+    return out
 
 
 def fading(spread_db):
@@ -91,17 +156,19 @@ def table(title, rows, errs, key, edges, unit):
             print(f"  {f'{lo:g} to {hi:g} {unit}':<16}{len(e):>9}{st.fmean(e):>+9.1f} dB{st.pstdev(e):>6.1f} dB")
 
 
-def check(rows, mhz, power, name):
+def check(rows, mhz, power, name, weakest=None):
     flights = sorted({r.flight for r in rows})
     if len(flights) < 2:
         sys.exit("At least two flights are needed: one to fit and one to test.")
     learn_on = set(flights[::2])
     learn = [r for r in rows if r.flight in learn_on]
     unseen = [r for r in rows if r.flight not in learn_on]
-    m = fit(learn, mhz)
+    if weakest is not None:
+        learn, unseen = ([r for r in v if r.dbm >= weakest] for v in (learn, unseen))
+        learn = learn[:: max(1, len(learn) // 4000)]  # enough to fit, and much quicker
+    m = fit(learn, mhz, weakest)
     errs = errors(unseen, mhz, m)
-    a, b = line_fit(decades(learn), [r.dbm for r in learn])
-    plain = [a + b * d - r.dbm for r, d in zip(unseen, decades(unseen))]
+    plain = errors(unseen, mhz, fit_one(learn, mhz, False, 0.0, weakest))
     mean, spread, simple = st.fmean(errs), st.pstdev(errs), st.pstdev(plain)
     print(f"Fitted on {len(learn_on)} flights ({len(learn)} samples), tested on {len(flights) - len(learn_on)} others ({len(unseen)} samples)")
     print(f"  Distance exponent      {m['exponent']:.2f}")
@@ -110,10 +177,16 @@ def check(rows, mhz, power, name):
     print(f"  Power plus gains       {m['offset']:.1f} dBm, against {power:g} dBm sent")
     print(f"\nOn the unseen flights\n  Average error          {mean:+.2f} dB   (aim: within 2)")
     print(f"  Spread                 {spread:.2f} dB, against {simple:.2f} dB for distance alone")
+    print("\n  The shipped open_field exponent, with only the power fitted")
+    for rods in (True, False):
+        e = errors(unseen, mhz, fit_one(learn, mhz, rods, 0.0, weakest, 2.118))
+        print(f"  {'Rod antennas' if rods else 'Even antennas':<22} average error {st.fmean(e):+.2f} dB, spread {st.pstdev(e):.2f} dB")
     table("Distance", unseen, errs, lambda r: r.distance, [0, 25, 50, 100, 150, 200, 300, 500, 1000, 5000], "m")
     table("Height", unseen, errs, lambda r: r.height, [0, 10, 20, 30, 50, 75, 100, 150, 500], "m")
     table("Tilt", unseen, errs, lambda r: r.tilt, [0, 2, 5, 10, 20, 90], "deg")
     ok = abs(mean) <= 2 and spread <= simple + 0.05
+    if not m["rods"] and not m["ground"]:
+        print("\nThe best fit uses distance alone, so its spread cannot differ from the comparison's.")
     print(f"\n{'PASS' if ok else 'FAIL'}. Settings to paste under [network]:")
     print(f"# From {name}, {len(learn_on)} flights\nloss_exponent = {m['exponent']:.3f}\nantenna = \"{'dipole' if m['rods'] else 'isotropic'}\"\nground_reflection = {m['ground']}")
     print(f"fading = \"nakagami\"\nnakagami_m = {fading(m['spread']):.1f}  # assumes all remaining spread is fading")
@@ -204,7 +277,10 @@ def flights(path):
     if "stations" in spec:
         for r in read(here / spec["stations"], cols["stations"]):
             stations[r.get("flight", ""), r["station"]] = place(r["lat"], r["lon"], r["height"])
-    signal = list(read(here / spec["signal"], cols["signal"]))
+    keep, drop = spec.get("only", {}), spec.get("leave_out", {})
+    extra = {f"_{c}": c for c in (*keep, *drop)}
+    signal = [r for r in read(here / spec["signal"], {**cols["signal"], **extra})
+              if all(r[f"_{c}"] in v for c, v in keep.items()) and not any(r[f"_{c}"] in v for c, v in drop.items())]
     every = max(1, len(signal) // spec.get("samples", 100000))
     rows, skipped = [], 0
     for r in signal[::every]:
@@ -224,13 +300,13 @@ def flights(path):
                 to = stations.get((flight, r["station"])) or stations["", r["station"]]
             else:
                 to = place(r["station_lat"], r["station_lon"], r["station_height"])
-            rows.append(Row(flight, at, aim, to, float(r["rx_dbm"])))
+            rows.append(Row(flight, at, aim, to, spec.get("rx_scale", 1) * float(r["rx_dbm"])))
         except (KeyError, ValueError):
             skipped += 1
     print(f"Read {len(rows)} samples; {skipped} had no matching position or were damaged.")
     if not rows:
         sys.exit("Nothing to check. Look at the times, flight names and station names.")
-    return check(rows, spec.get("frequency_mhz", 2450), spec.get("power_dbm", 0), Path(path).stem)[0]
+    return check(rows, spec.get("frequency_mhz", 2450), spec.get("power_dbm", 0), Path(path).stem, spec.get("weakest_dbm"))[0]
 
 
 a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

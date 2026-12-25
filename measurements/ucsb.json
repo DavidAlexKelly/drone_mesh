@@ -1,0 +1,33 @@
+{
+  "signal": "ucsb/signal.csv",
+  "frequency_mhz": 2400,
+  "power_dbm": 8,
+  "rx_scale": -1,
+  "weakest_dbm": -92,
+  "only": {
+    "Transmitter_Id": [
+      "B"
+    ],
+    "Device": [
+      "xbee_v"
+    ]
+  },
+  "leave_out": {
+    "Flight_Group": [
+      "1",
+      "4"
+    ]
+  },
+  "columns": {
+    "signal": {
+      "flight": "Flight_Group",
+      "rx_dbm": "Rssi",
+      "lat": "Lat",
+      "lon": "Lon",
+      "height": "Altitude",
+      "station_lat": "Transmitter_Real_Lat",
+      "station_lon": "Transmitter_Real_Lon",
+      "station_height": "Transmitter_Real_Altitude"
+    }
+  }
+}

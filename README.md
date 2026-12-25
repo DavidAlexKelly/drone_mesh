@@ -151,11 +151,16 @@ uploaded and ArduPilot's own checks must pass.
 `python3 analysis/radio_check.py` compares the radio model with measurements. See
 `measurements/README.md`.
 
-- **Checked:** against published averages at 2.4 GHz, 35 to 200 m out and 9 to 122 m up, the shape is
-  typically 1.6 dB out with even antennas and 2.3 dB with rod antennas. Overall strength could not
-  be tested, because the gain of those antennas is not given.
-- **Not checked yet:** whole flights the model has not seen. That needs a 261 MB download by browser.
-- `open_field` uses a published distance exponent. `suburban` and `urban` are assumptions.
+- **Distance:** on real 2.4 GHz flights not used for fitting, the average error was 0.5 dB, within
+  the 2 dB aim. The `open_field` exponent (2.118) did as well as the best fit.
+- **Limits of that result:** transmit power was fitted, not predicted. The level shifts by about 2 dB
+  between flights, and 2 of 19 repeat checks with other data landed just outside 2 dB. The model did
+  no better than distance alone. The data covers open ground out to 270 m, and is not Wi-Fi.
+- **Antennas:** rod antennas are wrong for radios with small built-in ones. They raised the spread
+  from 4.4 to 5.3 dB. For those, use `preset = "open_field_built_in"`. Real rod antennas are untested.
+- **Fading:** signals varied more than `open_field` assumes, about 4.5 dB rather than 2.7 dB. Some of
+  that is the drone turning. `open_field_built_in` includes it.
+- `suburban` and `urban` are assumptions.
 
 ## Limits
 
