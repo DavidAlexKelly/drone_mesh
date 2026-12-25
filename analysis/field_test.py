@@ -190,9 +190,14 @@ def simulate(out, runs):
         for r in rows(d / "packets.csv"):
             if r["result"] == "broadcast":
                 got[int(r["from"])].append((float(r["sent_s"]), {int(x) for x in r["heard_by"].split()}))
-    import tomllib
-
-    return got, tomllib.loads((out / "replay-1/settings.toml").read_text())["network"]
+    net, section = {}, ""
+    for line in (out / "replay-1/settings.toml").read_text().splitlines():
+        if line.startswith("["):
+            section = line
+        elif section == "[network]" and " = " in line:
+            k, v = line.split(" = ", 1)
+            net[k] = v.strip('"') if v.startswith('"') else float(v) if v[0].isdigit() else v
+    return got, net
 
 
 def compare(folder, o, out):

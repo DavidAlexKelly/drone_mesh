@@ -440,7 +440,7 @@ def watching_changes_nothing():
     scene = TMP / "watched.toml"
     scene.write_text(CITY)
     sets = [x for s in on_town_map() for x in ("--set", s)]
-    subprocess.run([EXE, "run", scene, "-q", "--out", TMP / "alone", *sets], check=True, cwd=ROOT)
+    subprocess.run([EXE, "run", scene, "-q", "--out", TMP / "unwatched", *sets], check=True, cwd=ROOT)
     env = {**os.environ, "DRONEMESH_NO_BROWSER": "1"}
     web = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -470,10 +470,10 @@ def watching_changes_nothing():
 
     live = watch([EXE, "run", scene, "-q", "--view", "--out", TMP / "watched", *sets])
     for f in ("trajectory.csv", "packets.csv", "events.csv", "round_trips.csv", "encounters.csv"):
-        assert (TMP / "alone" / f).read_bytes() == (TMP / "watched" / f).read_bytes(), f"{f} differs"
+        assert (TMP / "unwatched" / f).read_bytes() == (TMP / "watched" / f).read_bytes(), f"{f} differs"
     assert len(live) >= 390 and any(f["l"] for f in live) and any(f.get("s") for f in live), f"{len(live)} pictures"
     again = watch([EXE, "view", TMP / "watched"])
-    rebuilt = watch([EXE, "view", TMP / "alone"])
+    rebuilt = watch([EXE, "view", TMP / "unwatched"])
     assert again == live, "the saved pictures differ"
     assert abs(len(rebuilt) - len(live)) < 5 and any(f["l"] for f in rebuilt), f"{len(rebuilt)} rebuilt pictures"
     return f"{len(live)} pictures of 25 drones"

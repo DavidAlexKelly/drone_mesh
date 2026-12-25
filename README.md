@@ -2,7 +2,8 @@
 
 Simulates drones, their mesh radio network and satellite links together, so that a bad link really
 does affect the flight. Each drone runs the real ArduPilot software. Drones can follow each other,
-terrain and buildings block signals, and satellites can behave like Starlink or Iridium.
+real places and buildings block signals, and satellites can behave like Starlink or Iridium. You can
+watch any run in 3D.
 
 ```
 ArduPilot (one per drone)  ⇄  Rust coordinator  ⇄  ns-3 (Wi-Fi mesh)
@@ -29,8 +30,11 @@ the two halves of the mesh must match.
 ```bash
 target/release/dronemesh run scenarios/01-quick-start.toml       # no ArduPilot or ns-3 needed
 target/release/dronemesh run scenarios/04-satellite-backup.toml
+target/release/dronemesh run scenarios/08-formation.toml --view  # watch it in the browser
 python3 scripts/acceptance.py                                    # checks everything on your computer
 ```
+
+(`dronemesh` below means `target/release/dronemesh`.)
 
 | Scenario | Shows |
 | --- | --- |
@@ -47,6 +51,44 @@ python3 scripts/acceptance.py                                    # checks everyt
 | `11-starlink-congestion` | Control over a busy Starlink-like link |
 | `12-iridium` | A drone in Australia, a gateway in Arizona |
 | `13-talk-by-satellite` | Two drones messaging by satellite |
+| `14-canary-wharf` | Ten drones between London towers. Needs its map |
+| `15-parliament-hill` | An open hill with trees. Needs its map |
+| `16-head-on`, `17-crossing` | Two drones on course to collide |
+| `18-swap-places` | Ten drones that all cross in one place |
+
+## Watch in 3D
+
+```bash
+dronemesh run scenarios/18-swap-places.toml --view    # while it runs
+dronemesh view runs/<folder>                          # afterwards; the latest run if you name none
+```
+
+It shows the ground, buildings, trees, drones, radio links and satellite links. Click a drone, or press
+its number, for its details and the satellites above it. Drag to turn, scroll to zoom. The coloured
+marks on the time line are crashes, link changes and drones giving way. Watching never changes the
+results. Only your own computer can open the page. A run made without `--view` can still be watched
+later, but does not show where satellites are.
+
+## Real places in England
+
+```bash
+dronemesh map fetch canary-wharf
+dronemesh map fetch parliament-hill
+dronemesh map fetch my-field --at 51.4700,-0.4500 --size 800      # any other place
+```
+
+This downloads open survey data and makes `maps/<name>/`: 1 m ground heights, buildings with each roof
+level, and trees. The building outlines come as one file of over 100 MB for all of London, downloaded
+once. `site.toml` in that folder holds the lines to paste into a scenario.
+
+- `keep_clear_m = 15` lifts routes that far above whatever is below, and moves starting places out of
+  buildings. Without it, `dronemesh check` warns about routes that meet a building.
+- `street_reflections = true` reduces losses near the ground, where signals bounce along streets. It
+  uses the 3GPP street model, which is an average, not this street.
+- Trees weaken signals by 0.35 dB a metre, up to 36 dB. Drones fly through them.
+- The survey is a few years old, so new buildings are missing. Heights should be within a metre or two.
+
+`dronemesh map build` makes a map from files you already have, for sites the download does not cover.
 
 ## Change things
 
@@ -59,7 +101,7 @@ dronemesh sweep scenarios/05-crowded-airwaves.toml \
     --vary network.interferers.count=0,10,20 --seeds 1..5        # many runs, one table
 ```
 
-(`dronemesh` here means `target/release/dronemesh`.) Notes on each setting are in
+Notes on each setting are in
 `crates/config/src/model.rs`.
 
 **Routes through the mesh:** set `network.routing`.
@@ -91,8 +133,11 @@ tests `etx_speed` was no better than `etx`.
 any other messages between them. If a follower hears nothing for 3 seconds, ArduPilot stops following.
 If the ground station loses the leader for 10 seconds, it calls the follower home.
 
+**Following a log:** a `path` drone can copy a flight log exactly. Use `track = "file.csv"` instead of `route`. The
+columns are those of `trajectory.csv`.
+
 **Terrain and buildings:** in `[world]`, `terrain` reads GeoTIFF, `.hgt` or `.asc` heights in latitude and longitude,
-`buildings` reads GeoJSON outlines, and `boxes` adds simple blocks. All heights in a route are above
+`buildings` reads GeoJSON outlines, `trees` reads tree heights, and `boxes` adds simple blocks. All heights in a route are above
 the takeoff point. `maps/example-ridge.asc` is invented.
 
 **Real satellites:** download today's orbits, then use them:
@@ -116,7 +161,9 @@ Each run gets a folder in `runs/`:
 | --- | --- |
 | `summary.json` | Totals |
 | `trajectory.csv` | Where each drone was |
-| `packets.csv` | Every packet: link, result, latency and relays |
+| `packets.csv` | Every packet: link, result, latency, relays, and who heard a broadcast |
+| `encounters.csv` | Each time two drones came within 5 m, or hit |
+| `map.json`, `view.jsonl` | What the 3D view draws |
 | `neighbours.csv`, `following.csv` | How old shared positions were, and how well drones followed |
 | `events.csv` | Waypoints, link changes and ArduPilot's messages |
 | `round_trips.csv` | Command round-trip times |
@@ -144,6 +191,7 @@ uploaded and ArduPilot's own checks must pass.
 | Satellites | `crates/satellite` | implement `Satellite` |
 | Mesh or satellite? | `crates/policy` | implement `LinkPolicy` |
 | Clock and ground station | `crates/engine` | |
+| 3D view | `crates/view` | |
 | Results | `crates/record` | |
 
 ## Checking the radio model
@@ -162,14 +210,27 @@ uploaded and ArduPilot's own checks must pass.
   that is the drone turning. `open_field_built_in` includes it.
 - `suburban` and `urban` are assumptions.
 
+To test it with your own radios, see `docs/field-tests.md`.
+
 ## Limits
 
 - The mesh is Wi-Fi at 2.4 GHz with a fixed data rate.
 - Signals bend over hills and roofs and round corners, and weaken through walls, but do not reflect
   between buildings.
-- Drones can hit buildings and the ground, but pass through each other.
+- Drones collide when their centres come within 0.5 m, and both then fall. They do not feel each other's
+  downwash. Those following one leader are not kept apart by avoidance.
+- Drones do not see buildings. Nothing steers them round one.
 - Starlink does not publish how it picks satellites or shares capacity. Those parts, and Iridium's
   equipment delay, are estimates. Weather is limited to steady rain.
+- The map maker was tested with invented survey data. London's real data has not been checked against
+  known building heights.
 - Only four-motor drones have a physics model.
+
+## Credits
+
+Maps made by `dronemesh map` contain Environment Agency LIDAR data (© Environment Agency) and OS
+OpenMap Local data (© Crown copyright and database right), both under the
+[Open Government Licence v3.0](https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/).
+Keep the map's `CREDITS.txt` with anything you share. The 3D view uses [three.js](https://threejs.org) (MIT).
 
 ns-3 is GPLv2 and ArduPilot is GPLv3. `ns3-adapter/` links with ns-3. Check the terms before sharing builds.

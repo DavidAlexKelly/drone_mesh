@@ -47,8 +47,8 @@ impl Encounters {
         let mut hits = vec![];
         for i in 0..at.len() {
             let Some(p) = at[i] else { continue };
-            for j in i + 1..at.len() {
-                let Some(q) = at[j] else { continue };
+            for (j, q) in at.iter().enumerate().skip(i + 1) {
+                let Some(q) = *q else { continue };
                 let near = self.c.near_miss_m;
                 if (p.x - q.x).abs() > near && self.closest < near {
                     continue;

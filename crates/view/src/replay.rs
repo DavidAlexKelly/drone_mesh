@@ -41,6 +41,9 @@ impl Table {
     }
 }
 
+/// Whether it arrived, by what, where from (or where it was lost), through whom, where to, and ms.
+type Sent = (bool, String, NodeId, Vec<NodeId>, NodeId, f64);
+
 /// Loads a finished run. One that was recorded with `--view` also shows satellites.
 pub fn load(dir: &Path, board: &Board) -> Result<()> {
     let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap_or_default();
@@ -62,7 +65,7 @@ pub fn load(dir: &Path, board: &Board) -> Result<()> {
     let num = |v: &str| v.parse::<f64>().unwrap_or(0.0);
     let key = |t: f64| (t * HZ).floor() as i64;
     // Packets and events by picture.
-    let mut packets: BTreeMap<i64, Vec<(bool, String, NodeId, Vec<NodeId>, NodeId, f64)>> = BTreeMap::new();
+    let mut packets: BTreeMap<i64, Vec<Sent>> = BTreeMap::new();
     if let Ok(t) = Table::read(&dir.join("packets.csv")) {
         let at = |n: &str| t.at(n);
         if let (Some(sent), Some(from), Some(to), Some(link), Some(result), Some(ms), Some(relays)) =
