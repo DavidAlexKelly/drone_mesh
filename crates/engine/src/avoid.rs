@@ -313,23 +313,52 @@ impl Agree {
             out.push(self.w.command(self.id as u8, mav::CMD_SET_MODE, 0, [1.0, mav::MODE_GUIDED as f32, 0.0, 0.0, 0.0, 0.0, 0.0]));
         }
         self.going = Some(pick);
-        // Change height, but stop short of anyone who will be here before it has passed them.
+        // Change height, but stop short of anyone who will be here before it has passed them, and
+        // back off from anyone already nearer than that.
         let up = pick > height;
-        let mut limit = pick;
+        let (mut floor, mut ceiling) = (f64::MIN, f64::MAX);
         for (_, t, when) in &near {
             let (low, high) = span(t);
-            let edge = if up { low - space } else { high + space };
-            let between = if up { edge >= height - 0.5 && edge < pick } else { edge <= height + 0.5 && edge > pick };
-            let past = if up { high + space - height } else { height - low + space };
-            if between && *when < past / CLIMB + 2.0 {
-                limit = if up { limit.min(edge) } else { limit.max(edge) };
+            let at = -t.pos.z;
+            if (at - height).abs() < 1.0 {
+                continue; // level with it already: leaving is what matters
+            }
+            let above = at > height;
+            let past = if above { high + space - height } else { height - low + space };
+            if *when > past / CLIMB + 2.0 {
+                continue;
+            }
+            if above {
+                ceiling = ceiling.min(if low > height { low } else { at } - space);
+            } else {
+                floor = floor.max(if high < height { high } else { at } + space);
             }
         }
+        let limit = if up { pick.min(ceiling.max(floor.min(height))) } else { pick.max(floor.min(ceiling.max(height))) };
         // Someone with priority at this same height: also slow down, so as not to meet them first.
         let soonest = near.iter().filter(|(id, t, _)| self.gives_way_to(*id, t) && !apart(span(t), (height, height))).map(|n| n.2).fold(f64::INFINITY, f64::min);
         let needs = (pick - height).abs().min(2.0 * space) / CLIMB + 1.0;
         let slow = ((soonest - needs) / 2.0).clamp(0.0, 1.0);
-        let v = v3(want.x * slow, want.y * slow, -(limit - height).clamp(-CLIMB, CLIMB));
+        // Someone who should give way but has not managed to yet: brake rather than insist.
+        let stuck = near.iter().filter(|(id, t, when)| *when > 0.0 && !self.gives_way_to(*id, t) && !apart(span(t), (height, height))).map(|n| n.2).fold(f64::INFINITY, f64::min);
+        let slow = slow.min(((stuck - 1.5) / 1.5).clamp(0.1, 1.0));
+        let mut v = v3(want.x * slow, want.y * slow, 0.0);
+        // Last resort, for a crowd where nobody can change height: keep to one side of anyone level
+        // and close. All turn the same way, so they circle round each other.
+        let room = self.c.distance_m * 0.7;
+        for t in self.heard.values() {
+            let there = t.pos + t.vel * secs(now - t.at);
+            let gap = v3(pos.x - there.x, pos.y - there.y, 0.0);
+            let far = gap.norm();
+            if far > room || far < 1e-3 || (pos.z - there.z).abs() > space - 0.5 {
+                continue;
+            }
+            let away = gap * (1.0 / far);
+            v = v - away * v.dot(away).min(0.0);
+            v += (away + v3(-away.y, away.x, 0.0)) * ((room - far) * 0.6);
+        }
+        let v = v * (self.speed / v.norm().max(self.speed));
+        let v = v3(v.x, v.y, -(limit - height).clamp(-CLIMB, CLIMB));
         out.push(self.w.velocity(self.id as u8, (now / 1_000_000) as u32, v));
     }
 }
@@ -377,22 +406,32 @@ mod tests {
 
     /// Ideal drones that do exactly what they are told, to test the rule on its own.
     fn fly(starts: &[(Vec3, Vec3)], share: Time) -> (f64, usize) {
+        fly_like(starts, share, &vec![(10.0, 0.0); starts.len()], 0.0)
+    }
+
+    /// The same with a speed and a waiting time for each drone, which take `lag` seconds to change
+    /// their speed.
+    fn fly_like(starts: &[(Vec3, Vec3)], share: Time, how: &[(f64, f64)], lag: f64) -> (f64, usize) {
         let c = Avoidance { method: Avoid::Agree, ..Default::default() };
         let mut pos: Vec<Vec3> = starts.iter().map(|s| s.0).collect();
-        let mut brains: Vec<Agree> = starts.iter().enumerate().map(|(i, s)| Agree::new(i as u16 + 1, &c, SITE, false, 10.0, vec![s.1])).collect();
+        let mut brains: Vec<Agree> = starts.iter().enumerate().map(|(i, s)| Agree::new(i as u16 + 1, &c, SITE, false, how[i].0, vec![s.1])).collect();
+        let mut vel = vec![Vec3::ZERO; starts.len()];
         let mut modes = vec![mav::MODE_AUTO; starts.len()];
         let mut told = vec![Vec3::ZERO; starts.len()];
         let mut ref_ = Encounters::new(&Default::default());
-        for k in 0..3000u64 {
+        for k in 0..6000u64 {
             let now = k * SECOND / 50;
-            let vel: Vec<Vec3> = (0..pos.len())
+            let wish: Vec<Vec3> = (0..pos.len())
                 .map(|i| {
                     if modes[i] == mav::MODE_GUIDED { return told[i] }
+                    if secs(now) < how[i].1 { return Vec3::ZERO }
                     let gap = starts[i].1 - pos[i];
-                    if gap.norm() < 0.5 { Vec3::ZERO } else { gap * (10.0 / gap.norm()) }
+                    if gap.norm() < 0.5 { Vec3::ZERO } else { gap * (how[i].0.min(gap.norm() * 2.0) / gap.norm()) }
                 })
                 .collect();
             for i in 0..pos.len() {
+                let gap = wish[i] - vel[i];
+                vel[i] += gap * if lag > 0.0 { 0.02 / lag } else { 1.0 };
                 pos[i] += vel[i] * 0.02;
                 let mut w = mav::Writer::new(i as u8 + 1, 1);
                 let f = frame(i as u8 + 1, pos[i], vel[i]);
@@ -436,6 +475,25 @@ mod tests {
         let starts: Vec<(Vec3, Vec3)> = (0..10).map(|k| (at(k as f64), at(k as f64 + 5.0))).collect();
         let (closest, _) = fly(&starts, SECOND / 5);
         assert!(closest > 2.0, "{closest} m");
+    }
+    #[test]
+    fn many_different_swaps() {
+        let mut rng = dm_core::rng::Rng::new(1, 1);
+        let mut results: Vec<(f64, u32)> = (0..300)
+            .map(|run| {
+                let at = |k: usize| { let (s, c) = (k as f64 * std::f64::consts::TAU / 10.0).sin_cos(); (100.0 * c, 100.0 * s) };
+                let starts: Vec<(Vec3, Vec3)> = (0..10)
+                    .map(|k| {
+                        let (a, b, z) = (at(k), at(k + 5), -39.0 - 2.0 * rng.uniform());
+                        (v3(a.0, a.1, z), v3(b.0, b.1, z))
+                    })
+                    .collect();
+                let how: Vec<(f64, f64)> = (0..10).map(|_| (6.0 + 4.0 * rng.uniform(), 4.0 * rng.uniform())).collect();
+                (fly_like(&starts, SECOND / 5, &how, 0.4).0, run)
+            })
+            .collect();
+        results.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(results[0].0 > 2.0, "{:?}", &results[..5]);
     }
     #[test]
     fn passing_well_clear_changes_nothing() {
