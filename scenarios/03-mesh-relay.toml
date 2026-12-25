@@ -8,6 +8,7 @@ stop_when_landed = false
 
 [network]
 backend = "ns3"
+routing = "etx"         # hop counting ("olsr") picks weak links here and loses 5 to 20% of packets
 loss_exponent = 2.8     # shortens the reliable range to about 80 m, so this fits in a small area
 
 [[events]]

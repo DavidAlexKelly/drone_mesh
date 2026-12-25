@@ -13,8 +13,8 @@ python3 analysis/radio_check.py --averages measurements/ucsb-table1.csv --power 
 
 ## Checking against whole flights
 
-The raw flights are at <https://datadryad.org/dataset/doi:10.25349/D9KS3W> (261 MB, download by
-browser). The page does not describe the columns, so look at them first:
+The raw flights are at <https://zenodo.org/records/4963701> (261 MB, CC0; the same files as
+[Dryad](https://datadryad.org/dataset/doi:10.25349/D9KS3W)). Put them in `measurements/ucsb/`. The page does not describe the columns, so look at them first:
 
 ```bash
 python3 analysis/radio_check.py --columns measurements/ucsb/*.csv
