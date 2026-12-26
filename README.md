@@ -55,6 +55,8 @@ python3 scripts/acceptance.py                                    # checks everyt
 | `15-parliament-hill` | An open hill with trees. Needs its map |
 | `16-head-on`, `17-crossing` | Two drones on course to collide |
 | `18-swap-places` | Ten drones that all cross in one place |
+| `19-find-a-jammer` | Ten drones find a hidden jammer over open ground |
+| `20-jammer-canary-wharf` | The same among London towers. Needs its map |
 
 ## Watch in 3D
 
@@ -68,6 +70,68 @@ its number, for its details and the satellites above it. Drag to turn, scroll to
 marks on the time line are crashes, near misses, link changes and drones giving way. Watching never changes the
 results. Only your own computer can open the page. A run made without `--view` can still be watched
 later, but does not show where satellites are.
+
+## Finding a jammer
+
+```bash
+dronemesh run scenarios/19-find-a-jammer.toml --view
+dronemesh run scenarios/19-find-a-jammer.toml --view --seed 2    # another hiding place
+```
+
+A jammer fills the mesh's channel with noise. The drones are not told where it is. They measure the noise
+around them, share readings over the mesh that is being jammed, and build a map of where it may be. In the
+view, pink squares are possible places and the ring holds 90% of the chance. Tick the box to see the truth.
+
+| `search.method` | Does |
+| --- | --- |
+| `sweep` | Flies back and forth over everything, whatever happens |
+| `cautious` | Goes where the map is least certain, but only where a link home should survive |
+| `bold` | Also flies out of contact, but only as deep as it can get out again in time |
+
+A drone that hears nothing from the ground station for `gcs_failsafe_s` lands where it is. A drone counts as lost
+if it crashes or lands more than 30 m from home.
+
+Ten drones, 420 seconds of searching, and the jammer somewhere new in each run. Every method gets the same
+hiding places, and none of these runs were used for tuning. "Found" means the ground station's map is
+within 50 m.
+
+| Place | Method | Silence allowed | Runs | Typical error | Found | Average lost | Found, with at most 1 lost |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Open ground | `sweep` | 120 s | 30 | 37 m | 20 | 3.0 | 18 |
+| Open ground | `cautious` | 120 s | 30 | 88 m | 9 | 0 | 9 |
+| Open ground | `bold` | 120 s | 30 | 31 m | 23 | 0.3 | 22 |
+| Open ground | `bold` | 60 s | 30 | 78 m | 8 | 0.3 | 8 |
+| Open ground | `bold` | 30 s | 30 | 79 m | 7 | 0.3 | 7 |
+| Invented city | `sweep` | 120 s | 15 | 112 m | 5 | 10 | 0 |
+| Invented city | `cautious` | 120 s | 15 | 86 m | 5 | 1.0 | 3 |
+| Invented city | `bold` | 120 s | 15 | 61 m | 6 | 1.1 | 5 |
+
+- **How long a drone may stay silent matters most.** Readings from close in are what pin a jammer down, and
+  drones cannot talk there.
+- **A team is lost when the jammer covers its launch site.** `bold` lost one drone or none in 29 of 30 runs on
+  open ground, and all ten in the other.
+- **The city is much harder.** Buildings hide the jammer and break the mesh. There the drones are also too
+  sure of themselves: with `cautious` and `bold`, the ring missed the jammer in 19 of 30 runs.
+
+Repeat it with `python3 analysis/compare_search.py`.
+
+Place your own with `[[jammers]]`, giving `position`, `power_dbm` and on and off times. Leave `position` out
+to hide it. The settings under `[search]` in `crates/config/src/model.rs` cover the area, heights, time and risk. For
+real autopilots, add `--set vehicles.0.kind=arducopter`.
+
+| File | Holds |
+| --- | --- |
+| `summary.json`, under `search` | Error, drones lost and time to find |
+| `jamming_map.csv` | Chance, expected noise and true noise for each square |
+| `readings.csv` | Every reading |
+| `search_progress.csv` | The ground station's best guess over time |
+
+What it leaves out:
+
+- The jammer affects only the mesh. GPS still works, though many real jammers block it too.
+- It assumes one jammer that does not move, and sends evenly in all directions.
+- Local signal bumps are random, 4 dB in size. That is an assumption, and it sets how close anyone can get.
+- Drones know their own position and carry the site map. Turn the map off with `search.know_the_map=false`.
 
 ## Real places in England
 
@@ -223,7 +287,7 @@ uploaded and ArduPilot's own checks must pass.
 | Terrain and buildings | `crates/world` | implement `World` |
 | Satellites | `crates/satellite` | implement `Satellite` |
 | Mesh or satellite? | `crates/policy` | implement `LinkPolicy` |
-| Clock and ground station | `crates/engine` | |
+| Clock, ground station and search | `crates/engine` | |
 | 3D view | `crates/view` | |
 | Results | `crates/record` | |
 

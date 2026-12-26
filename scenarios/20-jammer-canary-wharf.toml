@@ -27,7 +27,7 @@ gcs_failsafe_s = 120
 power_dbm = 20
 
 [search]
-method = "cautious"
+method = "bold"
 size_m = 800
 height_m = 70
 

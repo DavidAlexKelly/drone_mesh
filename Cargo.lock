@@ -182,7 +182,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "dm-config"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -193,14 +193,14 @@ dependencies = [
 
 [[package]]
 name = "dm-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "dm-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "dm-config",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "dm-network"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "dm-config",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "dm-policy"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "dm-config",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "dm-record"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "dm-core",
@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "dm-satellite"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "dm-vehicle"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "dm-config",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "dm-view"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "dm-core",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "dm-world"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "dm-config",
@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "dronemesh"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",

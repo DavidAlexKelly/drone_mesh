@@ -1,5 +1,5 @@
 # Ten drones look for a hidden jammer over open ground. The seed decides where it is.
-# Compare the ways to search:  --set search.method=sweep   or   bold
+# Compare the ways to search:  --set search.method=sweep   or   cautious
 schema = 1
 name = "find-a-jammer"
 seed = 1
@@ -23,7 +23,7 @@ gcs_failsafe_s = 120
 power_dbm = 16
 
 [search]
-method = "cautious"
+method = "bold"
 
 [drone_messages]
 position_hz = 1

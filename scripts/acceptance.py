@@ -511,6 +511,69 @@ def ten_drones_swap_places():
     return f"closest {s['separation']['closest_m']:.1f} m, {s['separation']['avoided']} times gave way"
 
 
+JAMMED = """schema = 1
+name = "jammed"
+seed = 1
+duration_s = 60
+[ground]
+ping_every_s = 0
+[[vehicles]]
+kind = "path"
+route = [[200, 0, 30, 100]]
+speed_ms = 20
+[[jammers]]
+position = [150, 80]
+power_dbm = POWER
+from_s = 30
+to_s = 45
+shadowing_db = 0
+[link_policy]
+kind = "mesh_only"
+[network]
+backend = "ns3"
+routing = "etx"
+"""
+
+
+@test
+def jamming_breaks_the_mesh():
+    """A jammer cuts a 200 m link only while it is on, and only if it is strong enough"""
+    said = []
+    for power in (20, -20):
+        scene = TMP / f"jammed{power}.toml"
+        scene.write_text(JAMMED.replace("POWER", str(power)))
+        subprocess.run([EXE, "run", scene, "-q", "--out", TMP / f"jammed{power}"], check=True, cwd=ROOT)
+        rows = [r for r in Run(TMP / f"jammed{power}").rows("packets") if r["kind"] == "mavlink" and r["from"] == "1"]
+        share = lambda a, b: sum(r["result"] == "delivered" for r in rows if a <= float(r["sent_s"]) < b) / sum(a <= float(r["sent_s"]) < b for r in rows)
+        got = [share(20, 29), share(31, 44), share(52, 58)]
+        want = [True, power < 0, True]
+        assert all((g > 0.95) == w for g, w in zip(got, want)) and (power < 0 or got[1] < 0.05), f"at {power} dBm: {got}"
+        said.append(f"{power} dBm: {got[1]:.0%}")
+    return f"delivered while on, {', '.join(said)}"
+
+
+@test
+def a_team_finds_a_jammer():
+    """Ten drones find a hidden jammer from shared noise readings, and nobody is lost"""
+    r = run("19-find-a-jammer.toml", "hunt", 'search.method="bold"', seed=4)
+    q = r.summary["search"]
+    assert q["error_m"] < 60 and q["drones_lost"] == 0, f"{q}"
+    assert q["reports_at_ground"] > 500 and len(r.rows("jamming_map")) == 32 * 32, f"{q}"
+    again = run("19-find-a-jammer.toml", "hunt2", 'search.method="bold"', seed=4)
+    assert again.summary["search"] == q, "the same seed gave another result"
+    return f"{q['error_m']:.0f} m from the truth, {q['reports_at_ground']} readings"
+
+
+@test
+def real_autopilots_search():
+    """Four ArduPilots take part in a search, come home and land"""
+    r = run("19-find-a-jammer.toml", "hunters", 'vehicles.0.kind="arducopter"', "vehicles.0.count=4", 'search.method="bold"', "search.size_m=500", "search.time_s=150",
+            "ground.position=[-280,0]", 'vehicles.0.formation={type="line",spacing_m=12,direction_deg=90,start=[-270,-18]}', "jammers=[{position=[60,40],power_dbm=10}]")
+    q = r.summary["search"]
+    assert q["drones_lost"] == 0 and q["reports_made"] > 100 and not r.summary["separation"]["collisions"], f"{q}"
+    return f"{q['reports_made']} readings, {q['error_m']:.0f} m from the truth"
+
+
 @test
 def logger_and_comparison():
     """The radio logger writes logs that the comparison tool reads, and that tool finds a wrong radio"""
