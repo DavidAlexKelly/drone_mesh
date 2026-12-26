@@ -574,6 +574,62 @@ def real_autopilots_search():
     return f"{q['reports_made']} readings, {q['error_m']:.0f} m from the truth"
 
 
+NO_GPS = ['vehicles.0.kind="arducopter"', "vehicles.0.count=4", "search.size_m=500", "search.time_s=150", "ground.position=[-280,0]",
+          'vehicles.0.formation={type="line",spacing_m=12,direction_deg=90,start=[-270,-18]}', "jammers=[{position=[60,40],power_dbm=10,gps_power_dbm=2}]"]
+
+
+@test
+def gps_jamming_brings_drones_down():
+    """ArduPilots that ignore GPS jamming fly into it and land; ones that watch for it get home"""
+    out = []
+    for heed in ("false", "true"):
+        q = run("21-jammer-and-gps.toml", f"gps-{heed}", *NO_GPS, f"search.heed_gps={heed}").summary["search"]
+        out.append(q)
+    blind, aware = out
+    assert blind["gps_failures"] >= 2 and blind["drones_lost"] >= 2, f"ignoring it: {blind}"
+    assert aware["drones_lost"] <= 1 and aware["gps_turned_back"] > 0, f"watching for it: {aware}"
+    return f"lost {blind['drones_lost']} of 4 ignoring it, {aware['drones_lost']} of 4 watching for it"
+
+
+@test
+def simple_drones_lose_gps_like_ardupilot():
+    """Simple drones and ArduPilot react alike: some seconds of flying on, then landing"""
+    scene = TMP / "gps.toml"
+    said = []
+    for kind in ("path", "arducopter"):
+        scene.write_text(f"""schema = 1
+name = "gps"
+seed = 1
+duration_s = 150
+[ground]
+ping_every_s = 0
+[[vehicles]]
+kind = "{kind}"
+formation = {{ type = "line", spacing_m = 12, start = [-250, 0] }}
+speed_ms = 8
+[[jammers]]
+position = [0, 300]
+power_dbm = -50
+gps_power_dbm = 40
+from_s = 45
+[search]
+method = "bold"
+size_m = 500
+heed_gps = false
+[network]
+backend = "simple"
+[link_policy]
+kind = "mesh_only"
+""")
+        subprocess.run([EXE, "run", scene, "-q", "--out", TMP / f"gps-{kind}"], check=True, cwd=ROOT)
+        r = Run(TMP / f"gps-{kind}")
+        lost = next(float(e["time_s"]) for e in r.rows("events") if e["event"] == "gps_lost")
+        lands = next(float(e["time_s"]) for e in r.rows("events") if e["event"] == "search_over")
+        assert 7 < lands - lost < 10, f"{kind} began landing {lands - lost:.1f} s after losing GPS"
+        said.append(f"{lands - lost:.1f} s")
+    return f"simple {said[0]}, ArduPilot {said[1]}"
+
+
 @test
 def logger_and_comparison():
     """The radio logger writes logs that the comparison tool reads, and that tool finds a wrong radio"""

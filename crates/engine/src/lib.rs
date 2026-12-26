@@ -254,15 +254,16 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
     let jammers = jam::Jammers::new(l, map.as_deref());
     let mut exposure = jam::Exposure::new(nodes.len());
     let mut meter = jam::Meter::new(s.seed, nodes.len(), s.search.reading_error_db, s.search.reading_bias_db);
+    let mut receivers = jam::Receivers::new(s.gps.clone(), nodes.len());
     let mut next_reading = 0;
     let speeds: Vec<(bool, f64, f64)> = s.vehicles.iter().flat_map(|g| std::iter::repeat_n((g.searches(), g.speed_ms, g.gcs_failsafe_s), g.count)).collect();
     let mut team = (s.search.method != SearchMethod::Off).then(|| {
         let who: Vec<(NodeId, Vec3, f64, f64)> = speeds.iter().zip(&plans).enumerate().filter(|(_, (v, _))| v.0).map(|(i, (v, p))| (i as NodeId + 1, p.start, v.1, v.2)).collect();
-        search::Team::new(l, site, map.clone(), nodes[0].pos, &who)
+        search::Team::new(l, site, map.clone(), nodes[0].pos, &who, s.search.heed_gps && s.search.method != SearchMethod::Sweep && jammers.any_gps())
     });
     let mut search_events = vec![];
     for j in &jammers.list {
-        rec.event(0.0, 0, "jammer", &format!("{:.0} dBm at {:.0} m north, {:.0} m east, height {:.0} m", j.power_dbm, j.pos.x, j.pos.y, -j.pos.z))?;
+        rec.event(0.0, 0, "jammer", &format!("{:.0} dBm at {:.0} m north, {:.0} m east, height {:.0} m{}", j.power_dbm, j.pos.x, j.pos.y, -j.pos.z, j.gps_dbm.map_or(String::new(), |p| format!(", GPS {p:.0} dBm"))))?;
     }
 
     let mut show = match &o.board {
@@ -270,7 +271,7 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
             let g = nodes[0].pos;
             let about = serde_json::json!({
                 "name": s.name, "seed": s.seed, "drones": vehicles.len(), "ground": [g.x, g.y, -g.z], "satellites": sat.is_some(),
-                "jammers": jammers.list.iter().map(|j| [j.pos.x, j.pos.y, -j.pos.z, j.power_dbm]).collect::<Vec<_>>(), "search": team.is_some(),
+                "jammers": jammers.list.iter().map(|j| [j.pos.x, j.pos.y, -j.pos.z, j.power_dbm, j.gps_dbm.unwrap_or(-200.0)]).collect::<Vec<_>>(), "search": team.is_some(),
             })
             .to_string();
             let mut file = std::io::BufWriter::new(std::fs::File::create(out.join("view.jsonl"))?);
@@ -412,12 +413,20 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
         for (i, n) in nodes.iter_mut().enumerate().filter(|_| !jammers.list.is_empty()) {
             if exposure.due(i, now, n.pos) {
                 n.jam_dbm = jammers.at(secs(now), &*world, n.pos, n.antenna);
+                if i > 0 && jammers.any_gps() && receivers.update(i, now, jammers.gps_at(secs(now), &*world, n.pos)) {
+                    let works = receivers.list[i].2;
+                    vehicles[i - 1].gps(works)?;
+                    rec.event(secs(now), n.id, if works { "gps_back" } else { "gps_lost" }, &format!("jamming {:.0} dBm", receivers.list[i].0))?;
+                }
             }
         }
         if let Some(t) = team.as_mut().filter(|_| now >= next_reading) {
             next_reading = now + SECOND / 2;
             for (n, _) in nodes[1..].iter().zip(&progress).filter(|x| x.1.was_armed && !x.1.summary.crashed) {
-                t.measured(now, n.id, meter.read(n.id as usize, n.jam_dbm));
+                let mesh = meter.read(n.id as usize, n.jam_dbm);
+                let (jam, _, fix) = receivers.list[n.id as usize];
+                let gps = if jammers.any_gps() { meter.read_gps(jam, s.gps.reading_error_db) } else { jam::GPS_NOISE };
+                t.measured(now, n.id, mesh, gps, fix);
             }
         }
         let mut hit = false;
@@ -746,6 +755,10 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
         if s.stop_when_landed && progress.iter().all(|p| p.summary.finished_at_s.is_some() && (!p.was_armed || p.summary.crashed)) {
             break "all drones landed";
         }
+        // Some may never have been able to take off, for want of GPS.
+        if team.is_some() && s.stop_when_landed && now > from_secs(s.ground.start_at_s + 60.0) && progress.iter().all(|p| !p.was_armed) {
+            break "nobody is flying";
+        }
     };
 
     if let Some(v) = &mut show {
@@ -769,10 +782,18 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
     rec.flush()?;
     let found = match team {
         Some(t) => {
-            let ends: Vec<(NodeId, bool, bool, Vec3, f64)> = progress
+            let ends: Vec<search::End> = progress
                 .iter()
                 .zip(&vehicles)
-                .map(|(p, v)| (v.id(), p.summary.crashed, p.summary.landed && !p.was_armed, v.state().pos, p.summary.finished_at_s.unwrap_or(secs(now))))
+                .map(|(p, v)| search::End {
+                    id: v.id(),
+                    crashed: p.summary.crashed,
+                    flew: p.was_armed || p.summary.landed || p.summary.crashed,
+                    landed: p.summary.landed && !p.was_armed,
+                    pos: v.state().pos,
+                    at_s: p.summary.finished_at_s.unwrap_or(secs(now)),
+                    fix: receivers.list[v.id() as usize].2,
+                })
                 .collect();
             Some(t.finish(out, &jammers, secs(now), &ends)?)
         }

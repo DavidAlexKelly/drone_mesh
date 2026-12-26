@@ -254,6 +254,12 @@ impl Vehicle for ArduCopter {
         }
     }
 
+    /// Silences the simulated receiver, as heavy jamming does. ArduPilot has to notice and cope.
+    fn gps(&mut self, works: bool) -> Result<()> {
+        let f = mavlink::Writer::new(255, 192).set_param(self.id as u8, "SIM_GPS1_ENABLE", works as u8 as f32);
+        self.deliver(&f)
+    }
+
     fn crash(&mut self, falls: bool) {
         self.quad.crashed = true;
         self.quad.falling = falls;

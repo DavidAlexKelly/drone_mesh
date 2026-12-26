@@ -89,6 +89,8 @@ pub struct PathVehicle {
     /// Velocity last asked for in Guided mode, and when.
     told: (Vec3, u64),
     heard_us: u64,
+    /// When GPS was lost, if it is.
+    blind_us: Option<u64>,
     wait: f64,
     armed: bool,
     crashed: bool,
@@ -122,6 +124,7 @@ impl PathVehicle {
             attitude: [0.0; 3],
             told: (Vec3::ZERO, 0),
             heard_us: 0,
+            blind_us: None,
             wait: 0.0,
             armed: false,
             crashed: false,
@@ -168,6 +171,8 @@ impl Vehicle for PathVehicle {
                 // ArduPilot stops too when commands stop coming.
                 mav::MODE_GUIDED if self.time_us < self.told.1 + 3_000_000 => self.told.0,
                 mav::MODE_RTL if away.norm() > 1.0 => away * (self.s.speed_ms.min(away.norm()) / away.norm()),
+                // Landing without GPS, ArduPilot levels out and drifts to a stop.
+                mav::MODE_LAND if self.blind_us.is_some() => v3(before.x * 0.97, before.y * 0.97, 1.5),
                 mav::MODE_LAND | mav::MODE_RTL => v3(0.0, 0.0, if -self.pos.z - ground > 10.0 { 2.5 } else { 0.8 }),
                 _ => Vec3::ZERO,
             };
@@ -197,6 +202,11 @@ impl Vehicle for PathVehicle {
                 self.vel = gap * (self.s.speed_ms / gap.norm());
                 self.pos += self.vel * dt;
             }
+        }
+        // Measured on ArduCopter 4.7.3: it flies on for 8 s without GPS, then lands where it is.
+        if self.s.obeys.is_some() && self.armed && self.mode != mav::MODE_LAND && self.blind_us.is_some_and(|t| self.time_us > t + 8_000_000) {
+            self.mode = mav::MODE_LAND;
+            self.out.push(self.writer.heartbeat(2, 3, 209, self.mode));
         }
         if let Some((act, after_s)) = self.s.obeys.filter(|_| self.armed) {
             let mode = match act {
@@ -243,7 +253,11 @@ impl Vehicle for PathVehicle {
                 mav::SET_POSITION_TARGET_GLOBAL_INT => self.told = (v3(m.f32(16) as f64, m.f32(20) as f64, m.f32(24) as f64), self.time_us),
                 mav::COMMAND_LONG => {
                     let cmd = m.u16(28);
+                    let mut result = 0;
                     match cmd {
+                        // Like ArduPilot, it refuses modes that need a position it does not have.
+                        mav::CMD_SET_MODE if self.blind_us.is_some() && m.f32(4) as u32 != mav::MODE_LAND => result = 4,
+                        mav::CMD_ARM if self.blind_us.is_some() && self.s.obeys.is_some() => result = 4,
                         mav::CMD_SET_MODE => {
                             self.mode = m.f32(4) as u32;
                             if self.s.obeys.is_some() {
@@ -254,7 +268,7 @@ impl Vehicle for PathVehicle {
                         mav::CMD_ARM if self.leg == 0 => self.armed = m.f32(0) == 1.0,
                         _ => {}
                     }
-                    self.out.push(self.writer.command_ack(cmd, 0));
+                    self.out.push(self.writer.command_ack(cmd, result));
                 }
                 mav::TIMESYNC if m.i64(0) == 0 => {
                     self.out.push(self.writer.timesync(self.time_us as i64 * 1000, m.i64(8)));
@@ -277,6 +291,10 @@ impl Vehicle for PathVehicle {
             armed: self.armed,
             mode: self.mode,
         }
+    }
+    fn gps(&mut self, works: bool) -> Result<()> {
+        self.blind_us = (!works).then_some(self.time_us);
+        Ok(())
     }
     fn crash(&mut self, falls: bool) {
         self.crashed = true;

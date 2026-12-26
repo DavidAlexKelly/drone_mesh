@@ -268,6 +268,7 @@ function setHunt() {
     return { at: place(n, e, h + 16), tag: t, post };
   });
 }
+const jamsGps = () => (about.jammers || []).some(j => j[4] > -200);
 function drawHunt(k) {
   for (const j of drones.jammers) j.post.visible = $('truth').checked;
   let m = null;
@@ -293,7 +294,7 @@ function drawHunt(k) {
   ring.end();
   $('guess').hidden = false;
   const seen = about.jammers.length ? Math.min(...about.jammers.map(j => Math.hypot(j[0] - n, j[1] - e))) : 0;
-  $('guess').textContent = m.n ? `Best guess: within ${r} m, sending about ${p} dBm. From ${m.n} reading${PLURAL(m.n)}.` + ($('truth').checked ? ` Really ${seen.toFixed(0)} m off.` : '') : 'No readings yet.';
+  $('guess').textContent = m.n ? `Best guess: within ${r} m, sending about ${p} dBm. From ${m.n} reading${PLURAL(m.n)}.` + (m.gj && m.gj[0] > 0.9 ? ` It also jams GPS, at about ${m.gj[1]} dBm.` : '') + ($('truth').checked ? ` Really ${seen.toFixed(0)} m off.` : '') : 'No readings yet.';
   return m;
 }
 
@@ -309,11 +310,13 @@ function index(time) {
 }
 
 const marks = [];
-const KIND = { crashed: '--lost', near_miss: '--lost', backing_out: '--weak', heading_home: '--soft', search_over: '--lost', avoiding: '--weak', route_change: '--sat', scheduled: '--soft', warning: '--soft', autopilot: '--lost' };
+const KIND = { crashed: '--lost', near_miss: '--lost', gps_lost: '--lost', flying_on: '--good', backing_out: '--weak', heading_home: '--soft', search_over: '--lost', avoiding: '--weak', route_change: '--sat', scheduled: '--soft', warning: '--soft', autopilot: '--lost' };
 function words([, n, kind, text]) {
   const who = n ? `Drone ${n}` : 'Ground station';
   if (kind === 'crashed') return `${who} crashed: ${text}`;
   if (kind === 'near_miss') return `${who} ${text}`;
+  if (kind === 'gps_lost') return `${who} lost GPS`;
+  if (kind === 'flying_on') return `${who} flies on: ${text}`;
   if (kind === 'backing_out') return `${who} turns back: ${text}`;
   if (kind === 'heading_home') return `${who} goes home: ${text}`;
   if (kind === 'search_over') return `${who} is landing: ${text}`;
@@ -359,11 +362,13 @@ function draw(k, blend) {
     s.setXYZ(0, d.at.x, d.at.y, d.at.z);
     s.setXYZ(1, d.at.x, heightAt(-d.at.z, d.at.x), d.at.z);
     s.needsUpdate = true;
-    d.tag.className = 'tag' + (a[10] ? ' crashed' : d.id === chosen ? ' on' : '');
+    const blind = drones.gps && !drones.gps[i] && a[9];
+    d.tag.textContent = blind ? `${d.id} no GPS` : d.id;
+    d.tag.className = 'tag' + (a[10] || blind ? ' crashed' : d.id === chosen ? ' on' : '');
   });
   const route = drawLinks(k);
   const jam = drawHunt(k);
-  if (jam) drones.noise = jam.z;
+  if (jam) { drones.noise = jam.z; drones.gps = jam.g; }
   if (chosen) details(k, route);
   const recent = marks.filter(m => m[0] <= f.t && m[0] > f.t - 6).slice(-4);
   const key = recent.map(m => m.join()).join('|');
@@ -392,6 +397,7 @@ function details(k, route) {
     ['Its delay', r ? `${r[1].toFixed(0)} ms` : 'None yet'],
   ];
   if (drones.noise) rows.push(['Radio noise', `${drones.noise[chosen - 1]} dBm`]);
+  if (drones.gps && jamsGps()) rows.push(['GPS', drones.gps[chosen - 1] ? 'Working' : 'Jammed']);
   const dots = skyAt(k)[chosen];
   if (dots) rows.push(['Satellite', dots.find(x => x[4])?.[0] || 'None in view']);
   $('who').textContent = `Drone ${chosen}`;

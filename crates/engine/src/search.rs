@@ -1,8 +1,8 @@
 //! Drones that look for a jammer together. Everything here uses only what a real drone would have:
 //! its own position and noise meter, and whatever reached it over the mesh.
 use crate::avoid::read;
-use crate::belief::{Estimate, Guess, Report, Squares, Store};
-use crate::jam::{add_db, Jammers, Loss};
+use crate::belief::{Band, Estimate, Guess, Report, Squares, Store};
+use crate::jam::{add_db, Jammers, Loss, GPS_NOISE};
 use anyhow::Result;
 use dm_config::{Loaded, SearchMethod};
 use dm_core::geo::Geo;
@@ -38,6 +38,13 @@ const REPORTS_IN_PACKET: usize = 20;
 const STALE: Time = 5 * SECOND;
 /// How far around a place where contact broke a careful drone keeps away.
 const BAD_SPOT_M: f64 = 60.0;
+/// Room kept below the jamming that breaks a GPS fix: when planning, and before turning back.
+const GPS_ROOM_DB: f64 = 7.0;
+const GPS_TURN_DB: f64 = 4.0;
+/// Largest accepted chance that GPS fails at a place.
+const GPS_RISK: f64 = 0.1;
+/// Lowest height at which a drone that has its fix back stops landing and flies on.
+const STILL_UP_M: f64 = 15.0;
 
 /// Where drones may fly: a grid of crossings, without the ways that meet a building.
 struct Grid {
@@ -149,6 +156,8 @@ enum Phase {
     /// its autopilot lands it in the end.
     Back,
     Home,
+    /// Without GPS: flying back to where it last worked, until its autopilot starts to land it.
+    Blind,
     Down,
 }
 
@@ -199,12 +208,35 @@ struct Pilot {
     sum: (Vec3, f64, u32),
     first: Option<(Vec3, Time)>,
     reading: f64,
+    /// The same for the GPS band. And the last few readings of it, whether there is a fix, and the
+    /// last place where it was well clear of trouble.
+    gps_sum: f64,
+    gps: Vec<f64>,
+    fix: bool,
+    clear: (f64, f64),
+    /// Places where GPS failed or nearly did.
+    gps_bad: Vec<(f64, f64)>,
+    turned: Time,
+    /// What to carry on with once there is a fix again.
+    after: Phase,
 }
 
 impl Pilot {
     fn escape_s(&self, g: &Grid, pos: Vec3) -> f64 {
         self.escape.get(g.nearest(pos)).copied().unwrap_or(0.0)
     }
+}
+
+/// How a drone's flight ended.
+pub struct End {
+    pub id: NodeId,
+    pub flew: bool,
+    pub crashed: bool,
+    pub landed: bool,
+    pub pos: Vec3,
+    pub at_s: f64,
+    /// Whether its GPS worked.
+    pub fix: bool,
 }
 
 pub struct Event(pub NodeId, pub &'static str, pub String);
@@ -228,7 +260,18 @@ pub struct Summary {
     pub within_50_m_after_s: Option<f64>,
     pub drones: usize,
     pub drones_lost: usize,
+    /// Could not take off, for want of GPS or a link.
+    pub never_flew: usize,
     pub lost: Vec<NodeId>,
+    /// Of those, the ones without GPS at the end.
+    pub lost_without_gps: usize,
+    /// How often GPS failed in flight, and how often a drone turned back in time.
+    pub gps_failures: usize,
+    pub gps_turned_back: usize,
+    /// Like `jammed_area_match`, for where GPS fails. Missing if nobody mapped it.
+    pub no_gps_area_match: Option<f64>,
+    /// Share of the searched area where GPS really fails.
+    pub no_gps_share: f64,
     pub times_backed_out: usize,
     pub reports_at_ground: usize,
     pub reports_made: usize,
@@ -241,6 +284,9 @@ pub struct SearchMethodName(pub String);
 
 pub struct Team {
     c: dm_config::Search,
+    /// Whether the drones watch for GPS jamming, and the settings of their receivers.
+    heed: bool,
+    gps: dm_config::Gps,
     site: Geo,
     map: Option<Arc<Map>>,
     grid: Grid,
@@ -257,11 +303,13 @@ pub struct Team {
     /// How far each drone has got with sending things again.
     again: Vec<usize>,
     /// Expected losses that are asked for again and again: square to crossing, and between crossings.
-    from_square: Vec<f32>,
+    from_square: [Vec<f32>; 2],
     square_to_ground: Vec<f32>,
     between: Vec<f32>,
     to_ground: Vec<f32>,
     backed_out: usize,
+    gps_failures: usize,
+    gps_turned: usize,
     progress: Vec<(f64, Estimate, usize)>,
     next_estimate: Time,
     started: Time,
@@ -271,7 +319,7 @@ pub struct Team {
 
 impl Team {
     /// `starts` holds each drone's starting place, speed and failsafe time.
-    pub fn new(l: &Loaded, site: Geo, map: Option<Arc<Map>>, ground: Vec3, starts: &[(NodeId, Vec3, f64, f64)]) -> Team {
+    pub fn new(l: &Loaded, site: Geo, map: Option<Arc<Map>>, ground: Vec3, starts: &[(NodeId, Vec3, f64, f64)], heed: bool) -> Team {
         let s = &l.scenario;
         let c = s.search.clone();
         let homes: Vec<(f64, f64)> = starts.iter().map(|s| (s.1.x, s.1.y)).collect();
@@ -279,7 +327,11 @@ impl Team {
         let grid = Grid::new(c.centre, c.size_m, &homes, level[0], map.as_deref());
         let world = map.clone().filter(|_| c.know_the_map).map(|m| m as Arc<dyn World>);
         let squares = Squares::new(c.centre, c.size_m, c.grid_m, map.as_deref());
-        let guess = Guess::new(squares, Loss::new(&s.network), world, c.reading_error_db.hypot(c.reading_bias_db), c.model_error_db);
+        let mut bands = vec![Band::mesh(Loss::new(&s.network))];
+        if heed {
+            bands.push(Band::gps(Loss::gps(s.network.loss_exponent, s.gps.from_below_db)));
+        }
+        let guess = Guess::new(squares, bands, world, c.reading_error_db.hypot(c.reading_bias_db), c.model_error_db);
         let (nodes, k, m) = (s.vehicle_count() + 1, grid.at.len(), guess.squares.at.len());
         let (risk, quiet) = match c.method {
             SearchMethod::Cautious => (0.6, Some(4.0)),
@@ -317,6 +369,13 @@ impl Team {
                 sum: (Vec3::ZERO, 0.0, 0),
                 first: None,
                 reading: RADIO_NOISE,
+                gps_sum: 0.0,
+                gps: vec![],
+                fix: true,
+                clear: (home.x, home.y),
+                gps_bad: vec![],
+                turned: 0,
+                after: Phase::Search,
             })
             .collect();
         if c.method == SearchMethod::Sweep {
@@ -329,7 +388,11 @@ impl Team {
             mates: vec![BTreeMap::new(); nodes],
             next_talk: (0..nodes as u64).map(|i| TALK * i / nodes as u64).collect(),
             again: vec![0; nodes],
-            from_square: vec![f32::NAN; m * k],
+            from_square: [vec![f32::NAN; m * k], vec![f32::NAN; if heed { m * k } else { 0 }]],
+            heed,
+            gps: s.gps.clone(),
+            gps_failures: 0,
+            gps_turned: 0,
             square_to_ground: vec![f32::NAN; m],
             between: vec![f32::NAN; k * k],
             to_ground: vec![f32::NAN; k],
@@ -372,18 +435,30 @@ impl Team {
         }
     }
 
-    /// A new reading of a drone's noise meter. Several are averaged into each report.
-    pub fn measured(&mut self, now: Time, id: NodeId, dbm: f64) {
+    /// New readings of a drone's noise meters, and whether it has a GPS fix. Several are averaged
+    /// into each report.
+    pub fn measured(&mut self, now: Time, id: NodeId, dbm: f64, gps_dbm: f64, fix: bool) {
         let node = id as usize;
         let number = self.stores[node].reports[node].len() as u16;
         let Some(p) = self.pilot(id) else { return };
         p.reading = dbm;
-        let Some((pos, _)) = p.me.filter(|_| !matches!(p.phase, Phase::Climb | Phase::Down)) else { return };
+        p.fix = fix;
+        p.gps.push(gps_dbm);
+        if p.gps.len() > 3 {
+            p.gps.remove(0);
+        }
+        // Without a fix it does not know where a reading belongs.
+        let Some((pos, _)) = p.me.filter(|_| fix && !matches!(p.phase, Phase::Climb | Phase::Blind | Phase::Down)) else {
+            (p.sum, p.gps_sum, p.first) = ((Vec3::ZERO, 0.0, 0), 0.0, None);
+            return;
+        };
+        p.gps_sum += gps_dbm;
         let first = *p.first.get_or_insert((pos, now));
         p.sum = (p.sum.0 + pos, p.sum.1 + dbm, p.sum.2 + 1);
         if (pos - first.0).norm() >= REPORT_M || secs(now - first.1) >= REPORT_S {
             let k = 1.0 / p.sum.2 as f64;
-            let r = Report { node: id, number, pos: p.sum.0 * k, dbm: p.sum.1 * k }.rounded();
+            let r = Report { node: id, number, pos: p.sum.0 * k, dbm: p.sum.1 * k, gps_dbm: p.gps_sum * k }.rounded();
+            p.gps_sum = 0.0;
             p.sum = (Vec3::ZERO, 0.0, 0);
             p.first = None;
             self.stores[node].add(r, &mut self.guess);
@@ -498,9 +573,19 @@ impl Team {
                 p.contact = p.contact.max(now);
                 return to_mode(p, mav::MODE_GUIDED);
             }
+            Phase::Blind => return self.fly_blind(now, k, pos, events),
+            _ if self.heed && !p.fix => {
+                self.gps_failures += 1;
+                p.after = p.phase;
+                p.phase = Phase::Blind;
+                p.gps_bad.push((pos.x, pos.y));
+                return self.fly_blind(now, k, pos, events);
+            }
             // Its autopilot has decided something else, such as landing after a long silence.
             _ if p.mode == mav::MODE_LAND || p.mode == mav::MODE_RTL => {
-                events.push(Event(p.id, "search_over", format!("its autopilot took over, {:.0} s after last hearing the ground station", secs(now.saturating_sub(p.contact)))));
+                let why = if p.fix { format!("{:.0} s after last hearing the ground station", secs(now.saturating_sub(p.contact))) } else { "without GPS".into() };
+                self.gps_failures += !p.fix as usize;
+                events.push(Event(p.id, "search_over", format!("its autopilot took over, {why}")));
                 p.phase = Phase::Down;
                 return vec![];
             }
@@ -520,6 +605,18 @@ impl Team {
                 return self.steer(now, k, v3(0.0, 0.0, up));
             }
             p.off = true;
+        }
+        if self.heed {
+            let level = p.gps.iter().sum::<f64>() / p.gps.len().max(1) as f64;
+            if level < self.gps.back_below_dbm - 2.0 {
+                p.clear = here;
+            } else if level > self.gps.lost_above_dbm - GPS_TURN_DB && now > p.turned + 4 * SECOND {
+                p.turned = now;
+                p.gps_bad.push(here);
+                p.path.clear();
+                self.gps_turned += 1;
+                events.push(Event(p.id, "gps_warning", format!("GPS jamming at {level:.0} dBm, turning back")));
+            }
         }
         match p.phase {
             Phase::Search if self.retreat.is_some_and(|r| quiet > r) || (self.c.method == SearchMethod::Bold && quiet > 2 * SECOND && secs(quiet) + p.escape_s(&self.grid, pos) + RESERVE_S > p.failsafe_s) => {
@@ -588,6 +685,32 @@ impl Team {
         self.steer(now, k, v3(go.x, go.y, up))
     }
 
+    /// Back towards where GPS last worked well. ArduPilot steers by its other sensors for some
+    /// seconds, then lands. If the fix returns while it is still well up, it carries on.
+    fn fly_blind(&mut self, now: Time, k: usize, pos: Vec3, events: &mut Vec<Event>) -> Vec<Vec<u8>> {
+        let up = self.climb(k, pos);
+        let p = &mut self.pilots[k];
+        if p.fix {
+            if p.home.z - pos.z < STILL_UP_M {
+                return vec![]; // nearly down: finish landing
+            }
+            if p.mode != mav::MODE_GUIDED {
+                return vec![p.w.command(p.id as u8, mav::CMD_SET_MODE, 0, [1.0, mav::MODE_GUIDED as f32, 0.0, 0.0, 0.0, 0.0, 0.0])];
+            }
+            p.phase = p.after;
+            p.path.clear();
+            p.next_plan = now;
+            events.push(Event(p.id, "flying_on", "GPS is back".into()));
+            return vec![];
+        }
+        if p.mode == mav::MODE_LAND {
+            return vec![];
+        }
+        let d = v3(p.clear.0 - pos.x, p.clear.1 - pos.y, 0.0);
+        let v = d * (p.speed.min(d.norm() * 0.6) / d.norm().max(1e-6));
+        self.steer(now, k, v3(v.x, v.y, up))
+    }
+
     fn climb(&self, k: usize, pos: Vec3) -> f64 {
         ((self.pilots[k].z - pos.z) * 0.8).clamp(-2.0, 2.0)
     }
@@ -617,33 +740,33 @@ impl Team {
         }
     }
 
-    fn loss_from_square(&mut self, s: usize, k: usize) -> f64 {
+    fn loss_from_square(&mut self, band: usize, s: usize, k: usize) -> f64 {
         let at = s * self.grid.at.len() + k;
-        if self.from_square[at].is_nan() {
+        if self.from_square[band][at].is_nan() {
             let (n, e) = self.grid.at[k];
-            self.from_square[at] = self.guess.to_drone(self.guess.squares.at[s], v3(n, e, self.grid.z)) as f32;
+            self.from_square[band][at] = self.guess.to_drone(band, self.guess.squares.at[s], v3(n, e, self.grid.z)) as f32;
         }
-        self.from_square[at] as f64
+        self.from_square[band][at] as f64
     }
 
-    /// For each crossing: the chance of losing the link, how much a reading would teach, and the
-    /// chance of reaching the ground station without relays.
-    fn look_ahead(&mut self, now: Time, k: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    fn look_ahead(&mut self, now: Time, k: usize) -> Outlook {
         let id = self.pilots[k].id;
         let mut rng = self.pilots[k].rng.clone();
-        let draws = self.stores[id as usize].draw(DRAWS, &mut rng);
+        let draws = self.stores[id as usize].draw(DRAWS, &self.guess, &mut rng);
         self.pilots[k].rng = rng;
         let n = self.grid.at.len();
         // Those that could pass on this drone's messages: the ground station, and teammates in touch.
         // They must be in reach both where they are and where they are going.
         let mates: Vec<(usize, usize)> =
             self.mates[id as usize].iter().filter(|(m, x)| **m != GROUND && x.at + STALE > now && x.quiet_s < 4.0 && !x.going_home).map(|(_, x)| (self.grid.nearest(x.pos), self.grid.nearest(v3(x.goal.0, x.goal.1, 0.0)))).collect();
-        let noise: Vec<Vec<f64>> = draws.iter().map(|(s, p)| (0..n).map(|x| add_db(RADIO_NOISE, p - self.loss_from_square(*s, x))).collect()).collect();
+        let noise: Vec<Vec<f64>> = draws.iter().map(|(s, p, _)| (0..n).map(|x| add_db(RADIO_NOISE, p - self.loss_from_square(0, *s, x))).collect()).collect();
+        let bands = self.guess.bands.len();
+        let gps: Vec<Vec<f64>> = draws.iter().filter(|_| bands > 1).map(|(s, _, p)| (0..n).map(|x| add_db(GPS_NOISE, p - self.loss_from_square(1, *s, x))).collect()).collect();
         let at_ground: Vec<f64> = draws
             .iter()
-            .map(|(s, p)| {
+            .map(|(s, p, _)| {
                 if self.square_to_ground[*s].is_nan() {
-                    self.square_to_ground[*s] = self.guess.to_drone(self.guess.squares.at[*s], self.ground) as f32;
+                    self.square_to_ground[*s] = self.guess.to_drone(0, self.guess.squares.at[*s], self.ground) as f32;
                 }
                 add_db(RADIO_NOISE, p - self.square_to_ground[*s] as f64)
             })
@@ -697,12 +820,24 @@ impl Team {
                 risk[x] = 1.0;
             }
             // Where the possible jammers disagree most about the noise, a reading separates them best.
-            let mean = noise.iter().map(|v| v[x]).sum::<f64>() / draws.len() as f64;
-            let spread = noise.iter().map(|v| (v[x] - mean).powi(2)).sum::<f64>() / draws.len() as f64;
-            worth[x] = self.stores[id as usize].news(here) * (0.5 * (1.0 + spread / (self.c.model_error_db.powi(2) + self.c.reading_error_db.powi(2))).ln() + 0.01);
+            let teaches = |list: &[Vec<f64>]| {
+                let mean = list.iter().map(|v| v[x]).sum::<f64>() / list.len().max(1) as f64;
+                let spread = list.iter().map(|v| (v[x] - mean).powi(2)).sum::<f64>() / list.len().max(1) as f64;
+                0.5 * (1.0 + spread / (self.c.model_error_db.powi(2) + self.c.reading_error_db.powi(2))).ln()
+            };
+            worth[x] = self.stores[id as usize].news(here) * (teaches(&noise) + teaches(&gps) + 0.01);
         }
+        let no_gps = (0..n)
+            .map(|x| {
+                let at = self.grid.at[x];
+                if self.pilots[k].gps_bad.iter().any(|b| (b.0 - at.0).hypot(b.1 - at.1) < BAD_SPOT_M * 0.75) {
+                    return 1.0;
+                }
+                gps.iter().filter(|g| g[x] > self.gps.lost_above_dbm - GPS_ROOM_DB).count() as f64 / gps.len().max(1) as f64
+            })
+            .collect();
         let direct = (0..n).map(|x| (0..draws.len()).filter(|d| ground_ok(*d, x)).count() as f64 / draws.len() as f64).collect();
-        (risk, worth, direct)
+        Outlook { risk, worth, direct, no_gps }
     }
 
     fn plan(&mut self, now: Time, k: usize) {
@@ -715,15 +850,16 @@ impl Team {
         if phase == Phase::Back {
             // To the nearest place that should hear the ground station itself, and not one that it
             // has tried. Quickly, since its autopilot will land if the silence lasts.
-            let (_, _, direct) = self.look_ahead(now, k);
-            let (metres, before) = self.grid.from(map, pos, &vec![0.0; n]);
+            let o = self.look_ahead(now, k);
+            let direct = &o.direct;
+            let (metres, before) = self.grid.from(map, pos, &o.gps_detour());
             let p = &mut self.pilots[k];
             if p.path.is_empty() && p.goal != (p.home.x, p.home.y) && p.tried {
                 p.bad.push((pos.x, pos.y));
             }
             p.tried = true;
             let tried = |x: usize| p.bad.iter().any(|b| (b.0 - self.grid.at[x].0).hypot(b.1 - self.grid.at[x].1) < BAD_SPOT_M);
-            let likely: Vec<usize> = (0..n).filter(|x| direct[*x] > 0.7 && metres[*x].is_finite() && !tried(*x)).collect();
+            let likely: Vec<usize> = (0..n).filter(|x| direct[*x] > 0.7 && o.no_gps[*x] <= GPS_RISK && metres[*x].is_finite() && !tried(*x)).collect();
             let nearest = |list: Vec<usize>| list.into_iter().min_by(|a, b| metres[*a].total_cmp(&metres[*b]));
             // Best is one from which it could still get home before then, in case nobody answers.
             let from_home = self.grid.to_nearest(&[home]);
@@ -747,14 +883,16 @@ impl Team {
             }
             return;
         }
-        let (risk, worth, direct) = self.look_ahead(now, k);
+        let o = self.look_ahead(now, k);
+        let detour = o.gps_detour();
+        let Outlook { risk, worth, direct, no_gps } = o;
         if self.c.method == SearchMethod::Bold {
             let speed = self.pilots[k].speed;
             let good: Vec<usize> = (0..n).filter(|x| direct[*x] > 0.7).collect();
             self.pilots[k].escape = self.grid.to_nearest(&good).into_iter().map(|m| (m / speed).min(1e4)).collect();
         }
         // Risky places are worth a detour. Beyond that a careful drone will not choose them.
-        let extra: Vec<f64> = risk.iter().map(|r| if self.max_risk < 1.0 { 6.0 * (r - self.max_risk).max(0.0) } else { 0.0 }).collect();
+        let extra: Vec<f64> = risk.iter().zip(&detour).map(|(r, g)| g + if self.max_risk < 1.0 { 6.0 * (r - self.max_risk).max(0.0) } else { 0.0 }).collect();
         let (metres, before) = self.grid.from(map, pos, &extra);
         if phase == Phase::Home {
             if metres[home].is_finite() { self.go(k, &before, home) } else { self.straight_home(k) }
@@ -774,9 +912,12 @@ impl Team {
         // before its autopilot gives up. What it reads there is sent on afterwards.
         let depth = (p.failsafe_s - RESERVE_S) / 2.0;
         let deep = |x: usize| p.escape.get(x).is_some_and(|t| *t > depth);
-        let best = open.clone().filter(|x| risk[*x] <= self.max_risk && !deep(*x)).max_by(|a, b| score(*a).total_cmp(&score(*b)));
+        let best = open.clone().filter(|x| risk[*x] <= self.max_risk && no_gps[*x] <= GPS_RISK && !deep(*x)).max_by(|a, b| score(*a).total_cmp(&score(*b)));
         // With nowhere safe to go, the least risky place nearby is best, or staying put.
-        let best = best.or_else(|| open.min_by(|a, b| (risk[*a] + metres[*a] / 2000.0).total_cmp(&(risk[*b] + metres[*b] / 2000.0))));
+        let best = best.or_else(|| {
+            let bad = |x: &usize| risk[*x] + 3.0 * no_gps[*x] + metres[*x] / 2000.0;
+            open.min_by(|a, b| bad(a).total_cmp(&bad(b)))
+        });
         if let Some(x) = best {
             self.go(k, &before, x);
         }
@@ -801,21 +942,23 @@ impl Team {
         cells.truncate(400);
         let list: Vec<String> = cells.iter().map(|i| { let q = self.guess.squares.at[*i]; format!("[{:.0},{:.0},{:.0},{:.2}]", q.x, q.y, -q.z - 2.0, e.chance[*i] / top) }).collect();
         let noise: Vec<String> = self.pilots.iter().map(|p| format!("{:.0}", p.reading)).collect();
+        let gps: Vec<&str> = self.pilots.iter().map(|p| if p.fix { "1" } else { "0" }).collect();
         format!(
-            "{{\"e\":[{:.0},{:.0},{:.0},{:.0}],\"n\":{count},\"side\":{:.1},\"c\":[{}],\"z\":[{}]}}",
-            e.north, e.east, e.radius_m, e.power_dbm, self.guess.squares.step, list.join(","), noise.join(",")
+            "{{\"e\":[{:.0},{:.0},{:.0},{:.0}],\"n\":{count},\"side\":{:.1},\"c\":[{}],\"z\":[{}],\"g\":[{}],\"gj\":[{:.2},{:.0}]}}",
+            e.north, e.east, e.radius_m, e.power_dbm, self.guess.squares.step, list.join(","), noise.join(","), gps.join(","), e.gps_chance, e.gps_dbm
         )
     }
 
-    /// Compares the map with the truth and writes the result files. `ends` tells, for each drone,
-    /// whether it crashed, whether it is on the ground, where, and when it finished.
-    pub fn finish(mut self, out: &Path, jammers: &Jammers, now_s: f64, ends: &[(NodeId, bool, bool, Vec3, f64)]) -> Result<Summary> {
+    /// Compares the map with the truth and writes the result files. `ends` has one entry
+    /// for every drone.
+    pub fn finish(mut self, out: &Path, jammers: &Jammers, now_s: f64, ends: &[End]) -> Result<Summary> {
+        let end = |id: NodeId| ends.iter().find(|e| e.id == id).expect("every drone has an end");
         let lost: Vec<NodeId> = self
             .pilots
             .iter()
             .filter(|p| {
-                let e = ends.iter().find(|e| e.0 == p.id).expect("every drone has an end");
-                e.1 || !e.2 || (e.3.x - p.home.x).hypot(e.3.y - p.home.y) > 30.0
+                let e = end(p.id);
+                e.flew && (e.crashed || !e.landed || (e.pos.x - p.home.x).hypot(e.pos.y - p.home.y) > 30.0)
             })
             .map(|p| p.id)
             .collect();
@@ -838,9 +981,9 @@ impl Team {
         }
         let after = self.stores[0].estimate(&self.guess);
         let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("readings.csv"))?);
-        writeln!(f, "drone,number,north_m,east_m,height_m,noise_dbm")?;
+        writeln!(f, "drone,number,north_m,east_m,height_m,noise_dbm,gps_noise_dbm")?;
         for r in self.stores[0].reports.iter().flatten() {
-            writeln!(f, "{},{},{:.0},{:.0},{:.0},{:.1}", r.node, r.number, r.pos.x, r.pos.y, -r.pos.z, r.dbm)?;
+            writeln!(f, "{},{},{:.0},{:.0},{:.0},{:.1},{:.1}", r.node, r.number, r.pos.x, r.pos.y, -r.pos.z, r.dbm, r.gps_dbm)?;
         }
         f.flush()?;
 
@@ -848,34 +991,47 @@ impl Team {
         let nothing = dm_world::Empty;
         let world: &dyn World = self.map.as_deref().map_or(&nothing, |m| m);
         let top = v3(after.north, after.east, -self.map.as_ref().map_or(0.0, |m| m.top(after.north, after.east)) - 2.0);
-        let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("jamming_map.csv"))?);
-        writeln!(f, "north_m,east_m,chance,expected_noise_dbm,true_noise_dbm")?;
-        let (mut both, mut either, mut real) = (0, 0, 0);
-        // How far the readings were from what the estimate explains, so that the map shows what was
-        // really measured wherever a drone has been.
-        let odd: Vec<(Vec3, f64)> = self.stores[0].reports.iter().flatten().map(|r| (r.pos, r.dbm - add_db(RADIO_NOISE, after.power_dbm - self.guess.to_drone(top, r.pos)))).collect();
-        let measured = |p: Vec3| {
-            let (mut sum, mut weight) = (0.0, 0.3);
-            for (at, db) in &odd {
-                let w = (-(at.x - p.x).hypot(at.y - p.y).powi(2) / (2.0 * 25f64.powi(2))).exp();
-                sum += w * db;
-                weight += w;
-            }
-            sum / weight
+        let places: Vec<Vec3> = self.guess.squares.at.iter().map(|q| v3(q.x, q.y, self.grid.z)).collect();
+        let expected: Vec<Vec<f64>> = (0..self.guess.bands.len())
+            .map(|b| {
+                let (floor, power) = (self.guess.bands[b].floor, [after.power_dbm, after.gps_dbm][b]);
+                let explained = |p: Vec3| add_db(floor, power - self.guess.to_drone(b, top, p));
+                // How far the readings were from what the estimate explains, so that the map shows
+                // what was really measured wherever a drone has been.
+                let odd: Vec<(Vec3, f64)> = self.stores[0].reports.iter().flatten().map(|r| (r.pos, [r.dbm, r.gps_dbm][b] - explained(r.pos))).collect();
+                places
+                    .iter()
+                    .map(|p| {
+                        let (mut sum, mut weight) = (0.0, 0.3);
+                        for (at, db) in &odd {
+                            let w = (-(at.x - p.x).hypot(at.y - p.y).powi(2) / (2.0 * 25f64.powi(2))).exp();
+                            sum += w * db;
+                            weight += w;
+                        }
+                        (explained(*p) + sum / weight).max(floor)
+                    })
+                    .collect()
+            })
+            .collect();
+        let truly: Vec<f64> = places.iter().map(|p| add_db(RADIO_NOISE, jammers.at(now_s, world, *p, v3(0.0, 0.0, -1.0)))).collect();
+        let truly_gps: Vec<f64> = places.iter().map(|p| add_db(GPS_NOISE, jammers.gps_at(now_s, world, *p))).collect();
+        // The part that is jammed both on the map and in truth, divided by all that is in either.
+        let matching = |map: &[f64], real: &[f64], limit: f64| {
+            let either = map.iter().zip(real).filter(|(a, b)| **a > limit || **b > limit).count();
+            let both = map.iter().zip(real).filter(|(a, b)| **a > limit && **b > limit).count();
+            if either == 0 { 1.0 } else { both as f64 / either as f64 }
         };
-        for (q, c) in self.guess.squares.at.iter().zip(&after.chance) {
-            let p = v3(q.x, q.y, self.grid.z);
-            let expected = (add_db(RADIO_NOISE, after.power_dbm - self.guess.to_drone(top, p)) + measured(p)).max(RADIO_NOISE);
-            let is = add_db(RADIO_NOISE, jammers.at(now_s, world, p, v3(0.0, 0.0, -1.0)));
-            let (a, b) = (expected > self.c.jammed_above_dbm, is > self.c.jammed_above_dbm);
-            both += (a && b) as usize;
-            either += (a || b) as usize;
-            real += b as usize;
-            writeln!(f, "{:.0},{:.0},{c:.5},{expected:.1},{is:.1}", q.x, q.y)?;
+        let share = |real: &[f64], limit: f64| real.iter().filter(|v| **v > limit).count() as f64 / real.len() as f64;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("jamming_map.csv"))?);
+        writeln!(f, "north_m,east_m,chance,expected_noise_dbm,true_noise_dbm,expected_gps_noise_dbm,true_gps_noise_dbm")?;
+        for (i, p) in places.iter().enumerate() {
+            let gps = expected.get(1).map_or(String::new(), |g| format!("{:.1}", g[i]));
+            writeln!(f, "{:.0},{:.0},{:.5},{:.1},{:.1},{gps},{:.1}", p.x, p.y, after.chance[i], expected[0][i], truly[i], truly_gps[i])?;
         }
         f.flush()?;
         let near = jammers.list.iter().min_by(|a, b| (a.pos.x - ground.north).hypot(a.pos.y - ground.east).total_cmp(&(b.pos.x - ground.north).hypot(b.pos.y - ground.east)));
         let tenth = |x: f64| (x * 10.0).round() / 10.0;
+        let thousandth = |x: f64| (x * 1000.0).round() / 1000.0;
         let error = truth(ground.north, ground.east);
         Ok(Summary {
             method: SearchMethodName(serde_json::to_value(self.c.method)?.as_str().unwrap_or("").into()),
@@ -884,17 +1040,42 @@ impl Team {
             radius_m: tenth(ground.radius_m),
             inside_radius: error <= ground.radius_m,
             power_error_db: near.map_or(0.0, |j| tenth(ground.power_dbm - j.power_dbm)),
-            jammed_area_match: if either == 0 { 1.0 } else { (both as f64 / either as f64 * 1000.0).round() / 1000.0 },
-            jammed_share: (real as f64 / after.chance.len() as f64 * 1000.0).round() / 1000.0,
+            jammed_area_match: thousandth(matching(&expected[0], &truly, self.c.jammed_above_dbm)),
+            jammed_share: thousandth(share(&truly, self.c.jammed_above_dbm)),
+            lost_without_gps: lost.iter().filter(|id| !end(**id).fix).count(),
+            gps_failures: self.gps_failures,
+            gps_turned_back: self.gps_turned,
+            no_gps_area_match: expected.get(1).map(|g| thousandth(matching(g, &truly_gps, self.gps.lost_above_dbm))),
+            no_gps_share: thousandth(share(&truly_gps, self.gps.lost_above_dbm)),
             within_50_m_after_s: since,
             drones: self.pilots.len(),
             drones_lost: lost.len(),
+            never_flew: ends.iter().filter(|e| !e.flew && self.pilots.iter().any(|p| p.id == e.id)).count(),
             times_backed_out: self.backed_out,
             reports_at_ground: at_ground,
             reports_made: self.pilots.iter().map(|p| self.stores[p.id as usize].reports[p.id as usize].len()).sum(),
-            last_landing_s: tenth(self.pilots.iter().filter(|p| !lost.contains(&p.id)).map(|p| ends.iter().find(|e| e.0 == p.id).unwrap().4).fold(0.0, f64::max)),
+            last_landing_s: tenth(self.pilots.iter().filter(|p| !lost.contains(&p.id)).map(|p| end(p.id).at_s).fold(0.0, f64::max)),
             lost,
         })
+    }
+}
+
+/// What a drone expects at each crossing.
+struct Outlook {
+    /// Chance of losing the link.
+    risk: Vec<f64>,
+    /// How much a reading would teach.
+    worth: Vec<f64>,
+    /// Chance of reaching the ground station without relays.
+    direct: Vec<f64>,
+    /// Chance that GPS fails there.
+    no_gps: Vec<f64>,
+}
+
+impl Outlook {
+    /// Makes ways through places without GPS far dearer than any way round.
+    fn gps_detour(&self) -> Vec<f64> {
+        self.no_gps.iter().map(|g| 30.0 * (g - GPS_RISK).max(0.0)).collect()
     }
 }
 

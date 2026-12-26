@@ -1,0 +1,41 @@
+# Ten drones look for a hidden jammer that also blocks GPS. A drone that loses GPS lands within
+# seconds. The seed decides where it is.
+# See what happens to drones that do not watch for it:  --set search.heed_gps=false
+schema = 1
+name = "jammer-and-gps"
+seed = 1
+duration_s = 700
+
+[ground]
+position = [-430, 0]
+ping_every_s = 0
+
+# These drones are simple but fast to simulate. For real autopilots, use kind = "arducopter".
+[[vehicles]]
+kind = "path"
+count = 10
+formation = { type = "line", spacing_m = 12, direction_deg = 90, start = [-420, -54] }
+speed_ms = 8
+# A drone that hears nothing for this long lands where it is, and counts as lost.
+gcs_failsafe = "land"
+gcs_failsafe_s = 120
+
+[[jammers]]
+power_dbm = 16
+gps_power_dbm = 6
+
+[search]
+method = "bold"
+
+[drone_messages]
+position_hz = 1
+
+[network]
+backend = "ns3"
+routing = "etx"
+preset = "open_field"
+max_hops = 12
+tx_power_dbm = 20
+
+[link_policy]
+kind = "mesh_only"

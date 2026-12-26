@@ -222,6 +222,12 @@ fn print(s: &Summary, out: &Path) {
         println!("  Jammer                placed {:.0} m from where it is ({sure})", q.error_m);
         let which = q.lost.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(", ");
         println!("  Drones lost           {} of {}{}", q.drones_lost, q.drones, if which.is_empty() { which } else { format!(" ({which})") });
+        if q.never_flew > 0 {
+            println!("  Never took off        {} of {}", q.never_flew, q.drones);
+        }
+        if q.gps_failures + q.gps_turned_back + q.lost_without_gps > 0 {
+            println!("  GPS                   failed {} times, {} drones lost without it, turned back in time {} times", q.gps_failures, q.lost_without_gps, q.gps_turned_back);
+        }
         println!("  Search                {} readings reached the ground of {} made, turned back {} times", q.reports_at_ground, q.reports_made, q.times_backed_out);
     } else {
         println!("  Routes completed      {} of {}", s.drones_completed, s.drones.len());

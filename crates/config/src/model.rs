@@ -51,6 +51,8 @@ pub struct Scenario {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jammers: Vec<Jammer>,
     #[serde(default)]
+    pub gps: Gps,
+    #[serde(default)]
     pub search: Search,
     #[serde(default)]
     pub events: Vec<Event>,
@@ -685,6 +687,9 @@ pub struct Jammer {
     /// Total power in the mesh's channel, sent equally in all directions.
     #[serde(default = "jammer_power")]
     pub power_dbm: f64,
+    /// Total power in the GPS band. Leave out to leave GPS alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gps_power_dbm: Option<f64>,
     #[serde(default)]
     pub from_s: f64,
     #[serde(default = "for_ever")]
@@ -711,6 +716,22 @@ fn shadowing() -> f64 {
 fn shadowing_distance() -> f64 {
     30.0
 }
+
+settings!(
+    /// How drones' GPS receivers stand up to jamming. These are typical figures, not one product's.
+    Gps {
+        /// Jamming at the receiver that breaks its fix. GPS itself arrives at about -130 dBm, and
+        /// receivers cope with noise some 45 dB stronger.
+        lost_above_dbm: f64 = -85.0,
+        /// It finds its place again after this long below a lower level.
+        back_below_dbm: f64 = -90.0,
+        back_after_s: f64 = 5.0,
+        /// GPS aerials face the sky, so they hear a jammer on the ground less well.
+        from_below_db: f64 = 5.0,
+        /// Typical random error of the receiver's own jamming reading.
+        reading_error_db: f64 = 2.0,
+    }
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -753,6 +774,10 @@ settings!(
         model_error_db: f64 = 6.0,
         /// Whether the drones carry the site map and allow for buildings, hills and trees.
         know_the_map: bool = true,
+        /// Whether the drones watch for GPS jamming, when any jammer sends it: they map it too, keep
+        /// away from where it would blind them, and carry on if they get their fix back. A `sweep`
+        /// never does.
+        heed_gps: bool = true,
         /// Side of a map square, and the noise that counts as jammed when scoring.
         grid_m: f64 = 25.0,
         jammed_above_dbm: f64 = -80.0,
@@ -930,8 +955,10 @@ impl Scenario {
         need(a.method == Avoid::Off || m.position_hz >= 1.0, "drone_messages.position_hz: avoidance needs at least 1".into());
         for (i, j) in self.jammers.iter().enumerate() {
             need(j.shadowing_db >= 0.0 && j.shadowing_distance_m > 0.0, format!("jammers.{i}: shadowing must be 0 or more, over a distance above 0"));
+            need(j.gps_power_dbm.is_none_or(|p| (-50.0..=70.0).contains(&p)), format!("jammers.{i}.gps_power_dbm: use -50 to 70"));
             need((-50.0..=70.0).contains(&j.power_dbm), format!("jammers.{i}.power_dbm: use -50 to 70"));
         }
+        need(self.gps.back_below_dbm <= self.gps.lost_above_dbm && self.gps.back_after_s >= 0.0 && self.gps.reading_error_db > 0.0, "gps: back_below_dbm cannot be above lost_above_dbm, and the times and errors must be positive".into());
         let q = &self.search;
         if q.method != SearchMethod::Off {
             need(self.vehicles.iter().any(|v| v.searches()), "search: at least one group of drones must have no `route`".into());

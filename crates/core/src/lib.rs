@@ -244,6 +244,10 @@ pub trait Vehicle: Send {
     fn state(&self) -> VehicleState;
     /// It has hit something and its motors stop. It either drops to the ground or stays where it is.
     fn crash(&mut self, falls: bool);
+    /// Whether its GPS receiver has a fix, whenever that changes.
+    fn gps(&mut self, _works: bool) -> Result<()> {
+        Ok(())
+    }
     /// Simulated time starts now; preparation is over.
     fn clock_starts(&mut self) {}
     /// False when the vehicle already knows its route and needs no mission upload.

@@ -17,6 +17,7 @@ pub const COMMAND_LONG: u32 = 76;
 pub const COMMAND_ACK: u32 = 77;
 pub const SET_POSITION_TARGET_GLOBAL_INT: u32 = 86;
 pub const TIMESYNC: u32 = 111;
+pub const PARAM_SET: u32 = 23;
 pub const EKF_STATUS_REPORT: u32 = 193;
 pub const STATUSTEXT: u32 = 253;
 
@@ -57,6 +58,7 @@ const MESSAGES: &[(u32, u8, usize)] = &[
     (COMMAND_LONG, 152, 33),
     (COMMAND_ACK, 143, 10),
     (SET_POSITION_TARGET_GLOBAL_INT, 5, 53),
+    (PARAM_SET, 168, 23),
     (TIMESYNC, 34, 18),
     (EKF_STATUS_REPORT, 71, 26),
     (STATUSTEXT, 83, 54),
@@ -261,6 +263,11 @@ impl Writer {
     pub fn command(&mut self, target: u8, command: u16, attempt: u8, p: [f32; 7]) -> Vec<u8> {
         let b = p.iter().fold(Body::new(), |b, &v| b.f32(v));
         self.frame(COMMAND_LONG, b.u16(command).u8(target).u8(1).u8(attempt))
+    }
+    pub fn set_param(&mut self, target: u8, name: &str, value: f32) -> Vec<u8> {
+        let b = Body::new().f32(value).u8(target).u8(1);
+        let b = (0..16).fold(b, |b, i| b.u8(name.as_bytes().get(i).copied().unwrap_or(0)));
+        self.frame(PARAM_SET, b.u8(9))
     }
     pub fn command_ack(&mut self, command: u16, result: u8) -> Vec<u8> {
         self.frame(COMMAND_ACK, Body::new().u16(command).u8(result).u8(0).i32(0).u8(0).u8(0))
