@@ -24,8 +24,10 @@ const ABOVE: f64 = 8.0;
 /// How many possible jammers each decision is checked against.
 const DRAWS: usize = 16;
 /// Signal over noise that a packet needs, plus room for fading. And the weakest that radios notice.
-const MARGIN_DB: f64 = 13.0;
-const WEAKEST_DBM: f64 = -74.0;
+const MARGIN_DB: f64 = 8.0;
+const WEAKEST_DBM: f64 = -78.0;
+/// Seconds kept in hand when flying out of contact.
+const RESERVE_S: f64 = 10.0;
 const TICK: Time = SECOND / 5;
 const TALK: Time = SECOND;
 /// A new reading is sent after this distance or time.
@@ -114,6 +116,20 @@ impl Grid {
         (metres, before)
     }
 
+    /// Metres from each crossing to the nearest of some.
+    fn to_nearest(&self, good: &[usize]) -> Vec<f64> {
+        let n = self.at.len();
+        let (mut metres, mut done) = (vec![f64::INFINITY; n], vec![false; n]);
+        good.iter().for_each(|g| metres[*g] = 0.0);
+        while let Some(k) = (0..n).filter(|k| !done[*k] && metres[*k].is_finite()).min_by(|a, b| metres[*a].total_cmp(&metres[*b])) {
+            done[k] = true;
+            for &(to, d) in &self.ways[k] {
+                metres[to] = metres[to].min(metres[k] + d);
+            }
+        }
+        metres
+    }
+
     /// The crossings on the way, next one last.
     fn path(&self, before: &[usize], mut to: usize) -> Vec<(f64, f64)> {
         let mut out = vec![];
@@ -129,8 +145,8 @@ impl Grid {
 enum Phase {
     Climb,
     Search,
-    /// Heading home until it hears the ground station again. If it never does, its autopilot lands
-    /// it there in the end.
+    /// Heading for somewhere that should hear the ground station, until it does. If it never does,
+    /// its autopilot lands it in the end.
     Back,
     Home,
     Down,
@@ -167,6 +183,12 @@ struct Pilot {
     next: Time,
     next_plan: Time,
     contact: Time,
+    /// Seconds without the ground station before its autopilot lands it.
+    failsafe_s: f64,
+    /// Flying time from each crossing to somewhere that should hear the ground station.
+    escape: Vec<f64>,
+    /// It has flown to at least one place in the hope of hearing the ground station.
+    tried: bool,
     /// It has left its starting place.
     off: bool,
     wait_since: Option<Time>,
@@ -177,6 +199,12 @@ struct Pilot {
     sum: (Vec3, f64, u32),
     first: Option<(Vec3, Time)>,
     reading: f64,
+}
+
+impl Pilot {
+    fn escape_s(&self, g: &Grid, pos: Vec3) -> f64 {
+        self.escape.get(g.nearest(pos)).copied().unwrap_or(0.0)
+    }
 }
 
 pub struct Event(pub NodeId, pub &'static str, pub String);
@@ -226,6 +254,8 @@ pub struct Team {
     max_risk: f64,
     retreat: Option<Time>,
     next_talk: Vec<Time>,
+    /// How far each drone has got with sending things again.
+    again: Vec<usize>,
     /// Expected losses that are asked for again and again: square to crossing, and between crossings.
     from_square: Vec<f32>,
     square_to_ground: Vec<f32>,
@@ -240,8 +270,8 @@ pub struct Team {
 }
 
 impl Team {
-    /// `starts` holds each drone's starting place and speed.
-    pub fn new(l: &Loaded, site: Geo, map: Option<Arc<Map>>, ground: Vec3, starts: &[(NodeId, Vec3, f64)]) -> Team {
+    /// `starts` holds each drone's starting place, speed and failsafe time.
+    pub fn new(l: &Loaded, site: Geo, map: Option<Arc<Map>>, ground: Vec3, starts: &[(NodeId, Vec3, f64, f64)]) -> Team {
         let s = &l.scenario;
         let c = s.search.clone();
         let homes: Vec<(f64, f64)> = starts.iter().map(|s| (s.1.x, s.1.y)).collect();
@@ -253,14 +283,14 @@ impl Team {
         let (nodes, k, m) = (s.vehicle_count() + 1, grid.at.len(), guess.squares.at.len());
         let (risk, quiet) = match c.method {
             SearchMethod::Cautious => (0.6, Some(4.0)),
-            SearchMethod::Bold => (1.0, Some(4.0)),
+            SearchMethod::Bold => (1.0, None),
             _ => (1.0, None),
         };
         let quiet = quiet.map(|q| if c.retreat_after_s >= 0.0 { c.retreat_after_s } else { q });
         let mut pilots: Vec<Pilot> = starts
             .iter()
             .zip(&level)
-            .map(|((id, home, speed), z)| Pilot {
+            .map(|((id, home, speed, failsafe), z)| Pilot {
                 id: *id,
                 home: *home,
                 z: *z,
@@ -276,6 +306,9 @@ impl Team {
                 next: 0,
                 next_plan: 0,
                 contact: 0,
+                failsafe_s: *failsafe,
+                escape: vec![],
+                tried: false,
                 off: false,
                 wait_since: None,
                 back_since: None,
@@ -295,6 +328,7 @@ impl Team {
             stores: (0..nodes).map(|_| Store::new(nodes, &guess)).collect(),
             mates: vec![BTreeMap::new(); nodes],
             next_talk: (0..nodes as u64).map(|i| TALK * i / nodes as u64).collect(),
+            again: vec![0; nodes],
             from_square: vec![f32::NAN; m * k],
             square_to_ground: vec![f32::NAN; m],
             between: vec![f32::NAN; k * k],
@@ -398,6 +432,15 @@ impl Team {
                     break;
                 }
             }
+            // The ground station may hear this drone without being heard. Whatever it is last known
+            // to lack is sent again in turn, some each time.
+            if id != GROUND && self.mates[node].get(&GROUND).is_none_or(|m| m.at + STALE <= now) {
+                let has = |d: usize| self.mates[node].get(&GROUND).map_or(0, |m| m.has[d] as usize);
+                let list: Vec<&Report> = mine.reports.iter().enumerate().flat_map(|(d, r)| r.iter().skip(has(d))).collect();
+                let at = if list.is_empty() { 0 } else { self.again[node] % list.len() };
+                list.iter().skip(at).take(REPORTS_IN_PACKET / 2).for_each(|r| r.put(&mut b));
+                self.again[node] = at + REPORTS_IN_PACKET / 2;
+            }
             out.push((id, b));
         }
         out
@@ -479,11 +522,12 @@ impl Team {
             p.off = true;
         }
         match p.phase {
-            Phase::Search if self.retreat.is_some_and(|r| quiet > r) => {
+            Phase::Search if self.retreat.is_some_and(|r| quiet > r) || (self.c.method == SearchMethod::Bold && quiet > 2 * SECOND && secs(quiet) + p.escape_s(&self.grid, pos) + RESERVE_S > p.failsafe_s) => {
                 p.phase = Phase::Back;
                 p.bad.push(here);
                 p.back_since = None;
                 p.path.clear();
+                p.tried = false;
                 self.backed_out += 1;
                 events.push(Event(p.id, "backing_out", format!("heard nothing for {:.0} s, noise {:.0} dBm", secs(quiet), p.reading)));
             }
@@ -582,8 +626,9 @@ impl Team {
         self.from_square[at] as f64
     }
 
-    /// Chance of losing the link at each crossing, and how much a reading there would teach.
-    fn look_ahead(&mut self, now: Time, k: usize) -> (Vec<f64>, Vec<f64>) {
+    /// For each crossing: the chance of losing the link, how much a reading would teach, and the
+    /// chance of reaching the ground station without relays.
+    fn look_ahead(&mut self, now: Time, k: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
         let id = self.pilots[k].id;
         let mut rng = self.pilots[k].rng.clone();
         let draws = self.stores[id as usize].draw(DRAWS, &mut rng);
@@ -656,7 +701,8 @@ impl Team {
             let spread = noise.iter().map(|v| (v[x] - mean).powi(2)).sum::<f64>() / draws.len() as f64;
             worth[x] = self.stores[id as usize].news(here) * (0.5 * (1.0 + spread / (self.c.model_error_db.powi(2) + self.c.reading_error_db.powi(2))).ln() + 0.01);
         }
-        (risk, worth)
+        let direct = (0..n).map(|x| (0..draws.len()).filter(|d| ground_ok(*d, x)).count() as f64 / draws.len() as f64).collect();
+        (risk, worth, direct)
     }
 
     fn plan(&mut self, now: Time, k: usize) {
@@ -667,9 +713,24 @@ impl Team {
         let home = self.grid.nearest(self.pilots[k].home);
         let phase = self.pilots[k].phase;
         if phase == Phase::Back {
-            // The quickest way, since its autopilot will land if the silence lasts.
+            // To the nearest place that should hear the ground station itself, and not one that it
+            // has tried. Quickly, since its autopilot will land if the silence lasts.
+            let (_, _, direct) = self.look_ahead(now, k);
             let (metres, before) = self.grid.from(map, pos, &vec![0.0; n]);
-            if metres[home].is_finite() { self.go(k, &before, home) } else { self.straight_home(k) }
+            let p = &mut self.pilots[k];
+            if p.path.is_empty() && p.goal != (p.home.x, p.home.y) && p.tried {
+                p.bad.push((pos.x, pos.y));
+            }
+            p.tried = true;
+            let tried = |x: usize| p.bad.iter().any(|b| (b.0 - self.grid.at[x].0).hypot(b.1 - self.grid.at[x].1) < BAD_SPOT_M);
+            let likely: Vec<usize> = (0..n).filter(|x| direct[*x] > 0.7 && metres[*x].is_finite() && !tried(*x)).collect();
+            let nearest = |list: Vec<usize>| list.into_iter().min_by(|a, b| metres[*a].total_cmp(&metres[*b]));
+            // Best is one from which it could still get home before then, in case nobody answers.
+            let from_home = self.grid.to_nearest(&[home]);
+            let left = (p.failsafe_s - secs(now.saturating_sub(p.contact)) - RESERVE_S) * p.speed;
+            let safe = nearest(likely.iter().copied().filter(|x| metres[*x] + from_home[*x] < left).collect());
+            let to = safe.unwrap_or_else(|| if metres[home] < left + RESERVE_S * p.speed { home } else { nearest(likely).unwrap_or(home) });
+            if metres[to].is_finite() { self.go(k, &before, to) } else { self.straight_home(k) }
             return;
         }
         if self.c.method == SearchMethod::Sweep {
@@ -686,7 +747,12 @@ impl Team {
             }
             return;
         }
-        let (risk, worth) = self.look_ahead(now, k);
+        let (risk, worth, direct) = self.look_ahead(now, k);
+        if self.c.method == SearchMethod::Bold {
+            let speed = self.pilots[k].speed;
+            let good: Vec<usize> = (0..n).filter(|x| direct[*x] > 0.7).collect();
+            self.pilots[k].escape = self.grid.to_nearest(&good).into_iter().map(|m| (m / speed).min(1e4)).collect();
+        }
         // Risky places are worth a detour. Beyond that a careful drone will not choose them.
         let extra: Vec<f64> = risk.iter().map(|r| if self.max_risk < 1.0 { 6.0 * (r - self.max_risk).max(0.0) } else { 0.0 }).collect();
         let (metres, before) = self.grid.from(map, pos, &extra);
@@ -704,7 +770,11 @@ impl Team {
             worth[x] * (0.1 + 0.9 * taken) * kept / (metres[x] / p.speed + 10.0)
         };
         let open = (0..self.grid.inside).filter(|x| metres[*x].is_finite() && metres[*x] > 5.0);
-        let best = open.clone().filter(|x| risk[*x] <= self.max_risk).max_by(|a, b| score(*a).total_cmp(&score(*b)));
+        // A bold drone goes where it will hear nobody, but only as deep as it can be out again
+        // before its autopilot gives up. What it reads there is sent on afterwards.
+        let depth = (p.failsafe_s - RESERVE_S) / 2.0;
+        let deep = |x: usize| p.escape.get(x).is_some_and(|t| *t > depth);
+        let best = open.clone().filter(|x| risk[*x] <= self.max_risk && !deep(*x)).max_by(|a, b| score(*a).total_cmp(&score(*b)));
         // With nowhere safe to go, the least risky place nearby is best, or staying put.
         let best = best.or_else(|| open.min_by(|a, b| (risk[*a] + metres[*a] / 2000.0).total_cmp(&(risk[*b] + metres[*b] / 2000.0))));
         if let Some(x) = best {

@@ -721,7 +721,8 @@ pub enum SearchMethod {
     /// Go where the map is least certain, but only where a link home should survive, and back out
     /// soon after losing contact.
     Cautious,
-    /// Go where the map is least certain, whatever the risk, and back out after losing contact.
+    /// Go where the map is least certain, even out of contact, but only so deep that it can be out
+    /// again before its autopilot gives up (`gcs_failsafe_s`).
     Bold,
 }
 
@@ -740,7 +741,8 @@ settings!(
         time_s: f64 = 420.0,
         good_enough_m: f64 = 40.0,
         /// Largest accepted chance of losing the link, and seconds of silence before backing out.
-        /// Negative means the method's own: 0.6 and 4 for `cautious`, 1 and 4 for `bold`.
+        /// Negative means the method's own: 0.6 and 4 for `cautious`. `bold` accepts any risk and
+        /// works out for itself when to turn back.
         max_risk: f64 = -1.0,
         retreat_after_s: f64 = -1.0,
         /// Typical random error of one noise reading, and a fixed error that differs by drone.

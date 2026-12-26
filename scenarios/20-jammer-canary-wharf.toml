@@ -21,7 +21,7 @@ count = 10
 formation = { type = "line", spacing_m = 14, direction_deg = 90, start = [-280, -360] }
 speed_ms = 8
 gcs_failsafe = "land"
-gcs_failsafe_s = 30
+gcs_failsafe_s = 120
 
 [[jammers]]
 power_dbm = 20

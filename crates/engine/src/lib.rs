@@ -255,9 +255,9 @@ pub fn run(l: &Loaded, paths: &Paths, out: &Path, o: &Options) -> Result<Summary
     let mut exposure = jam::Exposure::new(nodes.len());
     let mut meter = jam::Meter::new(s.seed, nodes.len(), s.search.reading_error_db, s.search.reading_bias_db);
     let mut next_reading = 0;
-    let speeds: Vec<(bool, f64)> = s.vehicles.iter().flat_map(|g| std::iter::repeat_n((g.searches(), g.speed_ms), g.count)).collect();
+    let speeds: Vec<(bool, f64, f64)> = s.vehicles.iter().flat_map(|g| std::iter::repeat_n((g.searches(), g.speed_ms, g.gcs_failsafe_s), g.count)).collect();
     let mut team = (s.search.method != SearchMethod::Off).then(|| {
-        let who: Vec<(NodeId, Vec3, f64)> = speeds.iter().zip(&plans).enumerate().filter(|(_, (v, _))| v.0).map(|(i, (v, p))| (i as NodeId + 1, p.start, v.1)).collect();
+        let who: Vec<(NodeId, Vec3, f64, f64)> = speeds.iter().zip(&plans).enumerate().filter(|(_, (v, _))| v.0).map(|(i, (v, p))| (i as NodeId + 1, p.start, v.1, v.2)).collect();
         search::Team::new(l, site, map.clone(), nodes[0].pos, &who)
     });
     let mut search_events = vec![];
