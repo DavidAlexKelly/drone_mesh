@@ -100,7 +100,8 @@ impl Jammers {
                     let mut p = s.search.centre;
                     for _ in 0..1000 {
                         p = [0, 1].map(|i| s.search.centre[i] + half * (2.0 * place.uniform() - 1.0));
-                        if top(p[0], p[1]) - ground(p[0], p[1]) < 0.5 {
+                        let far = (p[0] - s.ground.position[0]).hypot(p[1] - s.ground.position[1]);
+                        if top(p[0], p[1]) - ground(p[0], p[1]) < 0.5 && far >= j.away_from_launch_m {
                             break;
                         }
                     }

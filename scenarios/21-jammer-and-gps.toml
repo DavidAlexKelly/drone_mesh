@@ -23,6 +23,8 @@ gcs_failsafe_s = 120
 [[jammers]]
 power_dbm = 16
 gps_power_dbm = 6
+# Drones could not even take off if it covered their launch site.
+away_from_launch_m = 400
 
 [search]
 method = "bold"

@@ -681,6 +681,10 @@ pub struct Jammer {
     /// which changes with the seed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<[f64; 2]>,
+    /// For a random place: at least this far from the ground station, because nobody would launch
+    /// where nothing works.
+    #[serde(default)]
+    pub away_from_launch_m: f64,
     /// Above the ground, or above the roof if it is on a building.
     #[serde(default = "jammer_height")]
     pub height_m: f64,
@@ -778,6 +782,9 @@ settings!(
         /// away from where it would blind them, and carry on if they get their fix back. A `sweep`
         /// never does.
         heed_gps: bool = true,
+        /// How far below the level that breaks a GPS fix they plan to stay. More is safer, but keeps
+        /// them further from the jammer.
+        gps_room_db: f64 = 7.0,
         /// Side of a map square, and the noise that counts as jammed when scoring.
         grid_m: f64 = 25.0,
         jammed_above_dbm: f64 = -80.0,
@@ -964,6 +971,7 @@ impl Scenario {
             need(self.vehicles.iter().any(|v| v.searches()), "search: at least one group of drones must have no `route`".into());
             need((100.0..=3000.0).contains(&q.size_m) && (10.0..=100.0).contains(&q.grid_m), "search: size_m can be 100 to 3000 and grid_m 10 to 100".into());
             need(q.height_m >= 5.0 && q.height_step_m >= 0.0, "search: height_m must be 5 or more and height_step_m 0 or more".into());
+            need((3.0..=30.0).contains(&q.gps_room_db), "search.gps_room_db: use 3 to 30".into());
             need(q.max_risk <= 1.0 && q.reading_error_db > 0.0 && q.model_error_db > 0.0, "search: check max_risk and the errors".into());
             need(self.avoidance.method == Avoid::Off, "avoidance.method: searching drones keep apart by height, so leave this off".into());
         }

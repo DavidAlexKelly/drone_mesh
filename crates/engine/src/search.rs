@@ -38,9 +38,8 @@ const REPORTS_IN_PACKET: usize = 20;
 const STALE: Time = 5 * SECOND;
 /// How far around a place where contact broke a careful drone keeps away.
 const BAD_SPOT_M: f64 = 60.0;
-/// Room kept below the jamming that breaks a GPS fix: when planning, and before turning back.
-const GPS_ROOM_DB: f64 = 7.0;
-const GPS_TURN_DB: f64 = 4.0;
+/// How much later than it plans for a drone turns back from GPS jamming, in dB.
+const GPS_LATER_DB: f64 = 3.0;
 /// Largest accepted chance that GPS fails at a place.
 const GPS_RISK: f64 = 0.1;
 /// Lowest height at which a drone that has its fix back stops landing and flies on.
@@ -610,7 +609,7 @@ impl Team {
             let level = p.gps.iter().sum::<f64>() / p.gps.len().max(1) as f64;
             if level < self.gps.back_below_dbm - 2.0 {
                 p.clear = here;
-            } else if level > self.gps.lost_above_dbm - GPS_TURN_DB && now > p.turned + 4 * SECOND {
+            } else if level > self.gps.lost_above_dbm - (self.c.gps_room_db - GPS_LATER_DB) && now > p.turned + 4 * SECOND {
                 p.turned = now;
                 p.gps_bad.push(here);
                 p.path.clear();
@@ -833,7 +832,7 @@ impl Team {
                 if self.pilots[k].gps_bad.iter().any(|b| (b.0 - at.0).hypot(b.1 - at.1) < BAD_SPOT_M * 0.75) {
                     return 1.0;
                 }
-                gps.iter().filter(|g| g[x] > self.gps.lost_above_dbm - GPS_ROOM_DB).count() as f64 / gps.len().max(1) as f64
+                gps.iter().filter(|g| g[x] > self.gps.lost_above_dbm - self.c.gps_room_db).count() as f64 / gps.len().max(1) as f64
             })
             .collect();
         let direct = (0..n).map(|x| (0..draws.len()).filter(|d| ground_ok(*d, x)).count() as f64 / draws.len() as f64).collect();
