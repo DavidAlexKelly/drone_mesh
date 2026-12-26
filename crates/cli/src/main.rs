@@ -217,7 +217,15 @@ fn print(s: &Summary, out: &Path) {
     let n = |v: Option<f64>, unit: &str| v.map_or("-".into(), |v| format!("{v:.1}{unit}"));
     let pct = |v: Option<f64>| n(v.map(|v| v * 100.0), "%");
     println!("\n{} (seed {}): {} after {:.1} s", s.scenario, s.seed, s.ended_because, s.simulated_s);
-    println!("  Routes completed      {} of {}", s.drones_completed, s.drones.len());
+    if let Some(q) = &s.search {
+        let sure = format!("90% sure within {:.0} m, sending {:+.0} dB from the truth", q.radius_m, q.power_error_db);
+        println!("  Jammer                placed {:.0} m from where it is ({sure})", q.error_m);
+        let which = q.lost.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(", ");
+        println!("  Drones lost           {} of {}{}", q.drones_lost, q.drones, if which.is_empty() { which } else { format!(" ({which})") });
+        println!("  Search                {} readings reached the ground of {} made, turned back {} times", q.reports_at_ground, q.reports_made, q.times_backed_out);
+    } else {
+        println!("  Routes completed      {} of {}", s.drones_completed, s.drones.len());
+    }
     for (name, l) in &s.links {
         println!(
             "  {:<21} {} packets, {} delivered, median {}, 95% within {}, {} relayed",
@@ -345,7 +353,7 @@ fn sweep(source: Source, vary: Vec<String>, seeds: &str, jobs: Option<usize>, ou
     let mut csv = std::fs::File::create(out.join("sweep.csv"))?;
     writeln!(
         csv,
-        "run,seed,{}drones,completed,simulated_s,mesh_delivered,mesh_delivered_settled,mesh_median_ms,mesh_p95_ms,mesh_relayed,satellite_sent,satellite_delivered,round_trip_ms,to_satellite,to_mesh,loop_packets,longest_loop_s,position_age_s,closest_m,near_misses,collisions,avoided,times_real_time",
+        "run,seed,{}drones,completed,simulated_s,mesh_delivered,mesh_delivered_settled,mesh_median_ms,mesh_p95_ms,mesh_relayed,satellite_sent,satellite_delivered,round_trip_ms,to_satellite,to_mesh,loop_packets,longest_loop_s,position_age_s,closest_m,near_misses,collisions,avoided,jammer_error_m,jammer_radius_m,drones_lost,jammed_area_match,times_real_time",
         names.iter().map(|n| format!("{n},")).collect::<String>()
     )?;
     let exe = std::env::current_exe()?;
@@ -412,6 +420,10 @@ fn sweep(source: Source, vary: Vec<String>, seeds: &str, jobs: Option<usize>, ou
             "/separation/near_misses",
             "/separation/collisions",
             "/separation/avoided",
+            "/search/error_m",
+            "/search/radius_m",
+            "/search/drones_lost",
+            "/search/jammed_area_match",
             "/wall_time/times_real_time",
         ] {
             line += &format!(",{}", cell(p));

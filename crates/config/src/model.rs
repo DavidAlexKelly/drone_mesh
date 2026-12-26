@@ -721,7 +721,7 @@ pub enum SearchMethod {
     /// Go where the map is least certain, but only where a link home should survive, and back out
     /// soon after losing contact.
     Cautious,
-    /// Go where the map is least certain, and back out only after a longer silence.
+    /// Go where the map is least certain, whatever the risk, and back out after losing contact.
     Bold,
 }
 
@@ -734,19 +734,20 @@ settings!(
         size_m: f64 = 800.0,
         /// The first drone's height above its start, and how much higher each of the others flies.
         height_m: f64 = 70.0,
-        height_step_m: f64 = 5.0,
+        height_step_m: f64 = 6.0,
         /// Everyone heads home after this long, or once the jammer is placed this closely (as the
         /// radius that holds 90% of the chance).
         time_s: f64 = 420.0,
-        good_enough_m: f64 = 25.0,
+        good_enough_m: f64 = 40.0,
         /// Largest accepted chance of losing the link, and seconds of silence before backing out.
-        /// Negative means the method's own: 0.1 and 4 for `cautious`, 1 and 15 for `bold`.
+        /// Negative means the method's own: 0.6 and 4 for `cautious`, 1 and 4 for `bold`.
         max_risk: f64 = -1.0,
         retreat_after_s: f64 = -1.0,
         /// Typical random error of one noise reading, and a fixed error that differs by drone.
         reading_error_db: f64 = 2.0,
         reading_bias_db: f64 = 1.0,
-        /// How wrong the drones expect their own prediction of signal loss to be.
+        /// How wrong the drones expect their own prediction of signal loss to be, in the open. Half of
+        /// any loss from buildings, hills and trees is added to this.
         model_error_db: f64 = 6.0,
         /// Whether the drones carry the site map and allow for buildings, hills and trees.
         know_the_map: bool = true,

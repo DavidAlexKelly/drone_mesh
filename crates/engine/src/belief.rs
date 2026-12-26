@@ -54,7 +54,13 @@ impl Squares {
         let at = (0..side * side)
             .map(|k| {
                 let (n, e) = (from(centre[0], k / side), from(centre[1], k % side));
-                v3(n, e, -map.map_or(0.0, |m| m.top(n, e)) - 2.0)
+                let Some(m) = map else { return v3(n, e, -2.0) };
+                // The open place nearest the middle of the square, or else the roof there.
+                let mut spots: Vec<(f64, f64)> = (0..25).map(|i| ((i / 5) as f64 / 5.0 - 0.4, (i % 5) as f64 / 5.0 - 0.4)).collect();
+                spots.sort_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)));
+                let open = spots.iter().map(|s| (n + s.0 * step, e + s.1 * step)).find(|(n, e)| m.top(*n, *e) - m.ground(*n, *e) < 0.5);
+                let (n, e) = open.unwrap_or((n, e));
+                v3(n, e, -m.top(n, e) - 2.0)
             })
             .collect();
         Squares { at, side, step }
@@ -103,12 +109,15 @@ impl Guess {
         let mut v = Vec::with_capacity(self.squares.at.len() * POWERS.len());
         for s in &self.squares.at {
             let loss = self.to_drone(*s, r.pos);
+            // The more that is in the way, the less a prediction is worth.
+            let hidden = loss - self.loss.distance((*s - r.pos).norm()) - self.loss.aerial(r.pos, UP, *s);
+            let model_db = self.model_db.hypot(hidden / 2.0);
             for k in POWERS {
                 let jam = power(k) - loss;
                 let total = add_db(RADIO_NOISE, jam);
                 // Where the radio's own noise dominates, errors in the jamming hardly show.
                 let share = 10f64.powf((jam - total) / 10.0);
-                let size = (self.reading_db.powi(2) + (self.model_db * share).powi(2)).sqrt();
+                let size = (self.reading_db.powi(2) + (model_db * share).powi(2)).sqrt();
                 let z = (r.dbm - total) / size;
                 // The last term stops one odd reading from ruling a place out for good.
                 v.push(((-0.5 * z * z).exp() / size + 1e-3).ln() as f32);
@@ -201,7 +210,7 @@ impl Store {
         let mut order: Vec<(f64, f64)> = chance.iter().enumerate().map(|(i, c)| (from(i, north, east), *c)).collect();
         order.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut held = 0.0;
-        let radius_m = order.iter().find(|(_, c)| { held += c; held >= 0.9 }).map_or(q.step, |o| o.0.max(q.step / 2.0));
+        let radius_m = order.iter().find(|(_, c)| { held += c; held >= 0.9 }).map_or(q.step * 0.75, |o| o.0.max(q.step * 0.75));
         let power_dbm = p.iter().enumerate().map(|(i, c)| c * power(i % k)).sum();
         Estimate { north, east, radius_m, power_dbm, chance }
     }

@@ -129,7 +129,8 @@ impl Grid {
 enum Phase {
     Climb,
     Search,
-    /// Heading home until it hears the ground station again.
+    /// Heading home until it hears the ground station again. If it never does, its autopilot lands
+    /// it there in the end.
     Back,
     Home,
     Down,
@@ -251,8 +252,8 @@ impl Team {
         let guess = Guess::new(squares, Loss::new(&s.network), world, c.reading_error_db.hypot(c.reading_bias_db), c.model_error_db);
         let (nodes, k, m) = (s.vehicle_count() + 1, grid.at.len(), guess.squares.at.len());
         let (risk, quiet) = match c.method {
-            SearchMethod::Cautious => (0.1, Some(4.0)),
-            SearchMethod::Bold => (1.0, Some(15.0)),
+            SearchMethod::Cautious => (0.6, Some(4.0)),
+            SearchMethod::Bold => (1.0, Some(4.0)),
             _ => (1.0, None),
         };
         let quiet = quiet.map(|q| if c.retreat_after_s >= 0.0 { c.retreat_after_s } else { q });
@@ -498,10 +499,6 @@ impl Team {
                     let up = self.climb(k, pos);
                     return self.steer(now, k, v3(0.0, 0.0, up));
                 }
-                let p = &mut self.pilots[k];
-                if p.phase == Phase::Back && gap(here, (p.home.x, p.home.y)) < 2.5 {
-                    p.phase = Phase::Home;
-                }
             }
             _ => {}
         }
@@ -531,7 +528,16 @@ impl Team {
         let p = &self.pilots[k];
         let go = p.path.last().map_or(Vec3::ZERO, |t| {
             let d = v3(t.0 - pos.x, t.1 - pos.y, 0.0);
-            let slow = if p.path.len() > 1 { p.speed } else { d.norm() * 0.6 };
+            // Slow down before a corner, so as not to swing wide into a building.
+            let slow = match p.path.len() {
+                1 => d.norm() * 0.6,
+                n => {
+                    let after = v3(p.path[n - 2].0 - t.0, p.path[n - 2].1 - t.1, 0.0);
+                    let bend = d.dot(after) / (d.norm() * after.norm()).max(1e-6);
+                    let through = if bend > 0.9 { p.speed } else { 1.5 + 2.0 * bend.max(0.0) };
+                    (through * through + 3.0 * d.norm()).sqrt()
+                }
+            };
             d * (p.speed.min(slow.max(0.5)) / d.norm().max(1e-6))
         });
         let up = self.climb(k, pos);
@@ -597,35 +603,51 @@ impl Team {
                 add_db(RADIO_NOISE, p - self.square_to_ground[*s] as f64)
             })
             .collect();
-        let (mut risk, mut worth) = (vec![0.0; n], vec![0.0; n]);
+        // Fill in the losses that are needed below.
         for x in 0..n {
             let (north, east) = self.grid.at[x];
             let here = v3(north, east, self.grid.z);
             if self.to_ground[x].is_nan() {
                 self.to_ground[x] = self.guess.between(here, self.ground) as f32;
             }
-            let mut ok = vec![false; draws.len()];
-            let reach = |loss: f64, d: usize, other: f64| {
-                let signal = self.tx_dbm - loss;
-                signal > WEAKEST_DBM && signal - noise[d][x].max(other) > MARGIN_DB
-            };
-            for (d, ok) in ok.iter_mut().enumerate() {
-                *ok = reach(self.to_ground[x] as f64, d, at_ground[d]);
+            for m in mates.iter().flat_map(|m| [m.0, m.1]) {
+                if self.between[x * n + m].is_nan() {
+                    let (mn, me) = self.grid.at[m];
+                    let db = self.guess.between(here, v3(mn, me, self.grid.z)) as f32;
+                    self.between[x * n + m] = db;
+                    self.between[m * n + x] = db;
+                }
             }
-            for &(m, g) in &mates {
-                for m in [m, g] {
-                    if self.between[x * n + m].is_nan() {
-                        let (mn, me) = self.grid.at[m];
-                        let db = self.guess.between(here, v3(mn, me, self.grid.z)) as f32;
-                        self.between[x * n + m] = db;
-                        self.between[m * n + x] = db;
+        }
+        let reach = |loss: f32, a: f64, b: f64| {
+            let signal = self.tx_dbm - loss as f64;
+            signal > WEAKEST_DBM && signal - a.max(b) > MARGIN_DB
+        };
+        let ground_ok = |d: usize, x: usize| reach(self.to_ground[x], noise[d][x], at_ground[d]);
+        let pair_ok = |d: usize, x: usize, y: usize| reach(self.between[x * n + y], noise[d][x], noise[d][y]);
+        // For each possible jammer: which teammates have a way to the ground station that does not
+        // need this drone. Otherwise two drones could each rely on the other and drift off together.
+        let rooted: Vec<Vec<bool>> = (0..draws.len())
+            .map(|d| {
+                let mut ok: Vec<bool> = mates.iter().map(|m| ground_ok(d, m.0) && ground_ok(d, m.1)).collect();
+                for _ in 0..mates.len() {
+                    for i in 0..mates.len() {
+                        ok[i] = ok[i] || (0..mates.len()).any(|j| ok[j] && pair_ok(d, mates[i].0, mates[j].0) && pair_ok(d, mates[i].1, mates[j].1));
                     }
                 }
-                for (d, ok) in ok.iter_mut().enumerate() {
-                    *ok |= [m, g].iter().all(|m| reach(self.between[x * n + m] as f64, d, noise[d][*m]));
-                }
+                ok
+            })
+            .collect();
+        let (mut risk, mut worth) = (vec![0.0; n], vec![0.0; n]);
+        for x in 0..n {
+            let (north, east) = self.grid.at[x];
+            let here = v3(north, east, self.grid.z);
+            let mut good = 0.0;
+            for (d, rooted) in rooted.iter().enumerate() {
+                let relay = || mates.iter().zip(rooted).any(|(m, r)| *r && pair_ok(d, x, m.0) && pair_ok(d, x, m.1));
+                good += (ground_ok(d, x) || relay()) as u8 as f64;
             }
-            risk[x] = ok.iter().filter(|o| !**o).count() as f64 / draws.len() as f64;
+            risk[x] = 1.0 - good / draws.len() as f64;
             if self.pilots[k].bad.iter().any(|b| (b.0 - north).hypot(b.1 - east) < BAD_SPOT_M) {
                 risk[x] = 1.0;
             }

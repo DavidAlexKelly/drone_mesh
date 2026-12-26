@@ -1,0 +1,52 @@
+# Ten drones look for a hidden jammer among the towers of Canary Wharf.
+# First get the map:  dronemesh map fetch canary-wharf
+# For real autopilots, add:  --set vehicles.0.kind=arducopter   (slower)
+schema = 1
+name = "jammer-canary-wharf"
+seed = 1
+duration_s = 800
+
+[site]
+latitude = 51.5049600
+longitude = -0.0195500
+altitude_m = 5.0
+
+[ground]
+position = [-300, -300]
+ping_every_s = 0
+
+[[vehicles]]
+kind = "path"
+count = 10
+formation = { type = "line", spacing_m = 14, direction_deg = 90, start = [-280, -360] }
+speed_ms = 8
+gcs_failsafe = "land"
+gcs_failsafe_s = 30
+
+[[jammers]]
+power_dbm = 20
+
+[search]
+method = "cautious"
+size_m = 800
+height_m = 70
+
+[world]
+terrain = "../maps/canary-wharf/terrain.asc"
+buildings = "../maps/canary-wharf/buildings.geojson"
+trees = "../maps/canary-wharf/trees.asc"
+street_reflections = true
+keep_clear_m = 15
+
+[drone_messages]
+position_hz = 1
+
+[network]
+backend = "ns3"
+routing = "etx"
+preset = "open_field"
+max_hops = 12
+tx_power_dbm = 20
+
+[link_policy]
+kind = "mesh_only"

@@ -3,6 +3,7 @@ import * as T from '/three.js';
 const $ = id => document.getElementById(id);
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const HZ = 10;
+const PLURAL = n => n === 1 ? '' : 's';
 const get = async path => (await fetch(path)).json();
 
 // Everything here is in metres: x is east, y is up, z is south.
@@ -24,7 +25,7 @@ scene.add(sun);
 const dark = matchMedia('(prefers-color-scheme: dark)');
 const look = {};
 function colours() {
-  for (const k of ['sky', 'good', 'weak', 'lost', 'sat', 'accent', 'ink', 'soft', 'line']) look[k] = new T.Color(css('--' + k));
+  for (const k of ['sky', 'good', 'weak', 'lost', 'sat', 'accent', 'jam', 'ink', 'soft', 'line']) look[k] = new T.Color(css('--' + k));
   const d = dark.matches;
   look.ground = new T.Color(d ? '#27372f' : '#cbd6c6');
   look.wall = new T.Color(d ? '#5a6872' : '#b9bfc2');
@@ -169,6 +170,7 @@ function setStage() {
   place(gn, ge, (base + Math.max(gh, base + 2)) / 2, mast.position);
   actors.add(mast);
   drones.ground = { at: place(gn, ge, Math.max(gh, base + 2)), tag: tag('Ground') };
+  setHunt();
 }
 
 // Lines of any thickness, whose ends move. Drawn solid, and faintly through whatever hides them.
@@ -240,6 +242,61 @@ function skyAt(k) {
   return {};
 }
 
+// --- the search for a jammer ---
+
+const hunt = new T.Group();
+scene.add(hunt);
+const tiles = new T.InstancedMesh(new T.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), new T.MeshBasicMaterial({ transparent: true, opacity: 0.55, depthWrite: false }), 400);
+tiles.frustumCulled = false;
+const ring = new Lines(96, 'jam');
+let shownMap = null;
+function setHunt() {
+  hunt.clear();
+  tiles.count = 0;
+  hunt.add(tiles);
+  shownMap = null;
+  for (const e of document.querySelectorAll('.jam')) e.hidden = !about.search;
+  const known = about.jammers || [];
+  $('truthbox').hidden = !known.length;
+  // Without a search there is nothing to give away.
+  if (!about.search) $('truth').checked = true;
+  drones.jammers = known.map(([n, e, h]) => {
+    const post = new T.Mesh(new T.ConeGeometry(5, 16, 4), new T.MeshLambertMaterial({ color: look.jam }));
+    place(n, e, h + 8, post.position);
+    hunt.add(post);
+    const t = tag('Jammer');
+    return { at: place(n, e, h + 16), tag: t, post };
+  });
+}
+function drawHunt(k) {
+  for (const j of drones.jammers) j.post.visible = $('truth').checked;
+  let m = null;
+  for (let i = k; i >= Math.max(0, k - 25) && !m; i--) m = frames[i].m;
+  if (!m || m === shownMap) return m;
+  shownMap = m;
+  const M = new T.Matrix4(), q = new T.Quaternion(), size = new T.Vector3(m.side * 0.94, 1, m.side * 0.94), c = new T.Color();
+  tiles.count = m.c.length;
+  m.c.forEach(([n, e, h, share], i) => {
+    // Stand clear of sloping ground.
+    const top = Math.max(h, ...[-1, 1].flatMap(a => [-1, 1].map(b => heightAt(n + a * m.side / 2, e + b * m.side / 2))));
+    tiles.setMatrixAt(i, M.compose(place(n, e, top + 1.5), q, size));
+    tiles.setColorAt(i, c.copy(look.ground).lerp(look.jam, 0.25 + 0.75 * Math.sqrt(share)));
+  });
+  tiles.instanceMatrix.needsUpdate = true;
+  if (tiles.instanceColor) tiles.instanceColor.needsUpdate = true;
+  const [n, e, r, p] = m.e, spots = [...Array(65).keys()].map(i => {
+    const a = i / 64 * 2 * Math.PI, x = n + r * Math.cos(a), y = e + r * Math.sin(a);
+    return place(x, y, heightAt(x, y) + 3);
+  });
+  ring.begin();
+  for (let i = 0; i < 64; i++) ring.add(spots[i], spots[i + 1]);
+  ring.end();
+  $('guess').hidden = false;
+  const seen = about.jammers.length ? Math.min(...about.jammers.map(j => Math.hypot(j[0] - n, j[1] - e))) : 0;
+  $('guess').textContent = m.n ? `Best guess: within ${r} m, sending about ${p} dBm. From ${m.n} reading${PLURAL(m.n)}.` + ($('truth').checked ? ` Really ${seen.toFixed(0)} m off.` : '') : 'No readings yet.';
+  return m;
+}
+
 // --- time ---
 
 let t = 0, playing = true, live = false, last = performance.now();
@@ -252,11 +309,14 @@ function index(time) {
 }
 
 const marks = [];
-const KIND = { crashed: '--lost', near_miss: '--lost', avoiding: '--weak', route_change: '--sat', scheduled: '--soft', warning: '--soft', autopilot: '--lost' };
+const KIND = { crashed: '--lost', near_miss: '--lost', backing_out: '--weak', heading_home: '--soft', search_over: '--lost', avoiding: '--weak', route_change: '--sat', scheduled: '--soft', warning: '--soft', autopilot: '--lost' };
 function words([, n, kind, text]) {
   const who = n ? `Drone ${n}` : 'Ground station';
   if (kind === 'crashed') return `${who} crashed: ${text}`;
   if (kind === 'near_miss') return `${who} ${text}`;
+  if (kind === 'backing_out') return `${who} turns back: ${text}`;
+  if (kind === 'heading_home') return `${who} goes home: ${text}`;
+  if (kind === 'search_over') return `${who} is landing: ${text}`;
   if (kind === 'avoiding') return `${who} gives way: ${text}`;
   if (kind === 'route_change') {
     const m = text.match(/^(\d+) to (\d+): \w+ -> (\w+)/);
@@ -302,6 +362,8 @@ function draw(k, blend) {
     d.tag.className = 'tag' + (a[10] ? ' crashed' : d.id === chosen ? ' on' : '');
   });
   const route = drawLinks(k);
+  const jam = drawHunt(k);
+  if (jam) drones.noise = jam.z;
   if (chosen) details(k, route);
   const recent = marks.filter(m => m[0] <= f.t && m[0] > f.t - 6).slice(-4);
   const key = recent.map(m => m.join()).join('|');
@@ -329,6 +391,7 @@ function details(k, route) {
     ['Last packet by', r ? (r[0] === 'mesh' ? 'Mesh' : 'Satellite') : 'None yet'],
     ['Its delay', r ? `${r[1].toFixed(0)} ms` : 'None yet'],
   ];
+  if (drones.noise) rows.push(['Radio noise', `${drones.noise[chosen - 1]} dBm`]);
   const dots = skyAt(k)[chosen];
   if (dots) rows.push(['Satellite', dots.find(x => x[4])?.[0] || 'None in view']);
   $('who').textContent = `Drone ${chosen}`;
@@ -363,10 +426,10 @@ function dome(dots) {
 const spot = new T.Vector3();
 function tags() {
   const w = innerWidth, h = innerHeight;
-  for (const d of [...drones, drones.ground]) {
+  for (const d of [...drones, drones.ground, ...(drones.jammers || [])]) {
     spot.copy(d.at).project(camera);
     const out = spot.z > 1 || Math.abs(spot.x) > 1.05 || Math.abs(spot.y) > 1.05;
-    d.tag.hidden = out;
+    d.tag.hidden = out || (d.post && !d.post.visible);
     if (!out) d.tag.style.transform = `translate(${((spot.x + 1) / 2 * w).toFixed(1)}px, ${((1 - spot.y) / 2 * h - 14).toFixed(1)}px) translate(-50%, -100%)`;
   }
 }
@@ -418,6 +481,7 @@ $('play').onclick = () => {
   press();
 };
 $('live').onclick = () => { live = !live; playing = true; press(); };
+$('truth').onchange = () => { shownMap = null; };
 $('close').onclick = () => pick(0);
 addEventListener('keydown', e => {
   if (e.target.matches('input, select, button')) return;

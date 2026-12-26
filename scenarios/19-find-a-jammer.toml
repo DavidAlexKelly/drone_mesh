@@ -13,7 +13,7 @@ ping_every_s = 0
 [[vehicles]]
 kind = "path"
 count = 10
-formation = { type = "line", spacing_m = 12, start = [-420, -54] }
+formation = { type = "line", spacing_m = 12, direction_deg = 90, start = [-420, -54] }
 speed_ms = 8
 # A drone that hears nothing for this long lands where it is, and counts as lost.
 gcs_failsafe = "land"

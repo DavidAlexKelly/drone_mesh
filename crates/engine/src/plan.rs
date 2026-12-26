@@ -51,7 +51,7 @@ pub fn plans(l: &Loaded, map: Option<&Map>) -> Vec<Plan> {
 fn open_place(m: &Map, n: f64, e: f64, taken: &[Plan]) -> (f64, f64) {
     let free = |n: f64, e: f64| {
         let z = -m.ground(n, e) - 1.0;
-        taken.iter().all(|p| (p.start.x - n).hypot(p.start.y - e) > 3.0)
+        taken.iter().all(|p| (p.start.x - n).hypot(p.start.y - e) > 6.0)
             && [(0.0, 0.0), (SIDE, 0.0), (-SIDE, 0.0), (0.0, SIDE), (0.0, -SIDE)].iter().all(|d| !m.inside_building(v3(n + d.0, e + d.1, z)))
     };
     for ring in 0..200 {
