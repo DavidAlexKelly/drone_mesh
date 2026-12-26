@@ -938,7 +938,7 @@ impl Team {
         let top = e.chance.iter().copied().fold(0.0, f64::max);
         let mut cells: Vec<usize> = (0..e.chance.len()).filter(|i| e.chance[*i] > top * 0.03).collect();
         cells.sort_by(|a, b| e.chance[*b].total_cmp(&e.chance[*a]));
-        cells.truncate(400);
+        cells.truncate(1500);
         let list: Vec<String> = cells.iter().map(|i| { let q = self.guess.squares.at[*i]; format!("[{:.0},{:.0},{:.0},{:.2}]", q.x, q.y, -q.z - 2.0, e.chance[*i] / top) }).collect();
         let noise: Vec<String> = self.pilots.iter().map(|p| format!("{:.0}", p.reading)).collect();
         let gps: Vec<&str> = self.pilots.iter().map(|p| if p.fix { "1" } else { "0" }).collect();

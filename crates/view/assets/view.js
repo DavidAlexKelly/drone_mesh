@@ -246,7 +246,7 @@ function skyAt(k) {
 
 const hunt = new T.Group();
 scene.add(hunt);
-const tiles = new T.InstancedMesh(new T.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), new T.MeshBasicMaterial({ transparent: true, opacity: 0.55, depthWrite: false }), 400);
+const tiles = new T.InstancedMesh(new T.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), new T.MeshBasicMaterial({ transparent: true, opacity: 0.55, depthWrite: false }), 1500);
 tiles.frustumCulled = false;
 const ring = new Lines(96, 'jam');
 let shownMap = null;
@@ -276,7 +276,8 @@ function drawHunt(k) {
   if (!m || m === shownMap) return m;
   shownMap = m;
   const M = new T.Matrix4(), q = new T.Quaternion(), size = new T.Vector3(m.side * 0.94, 1, m.side * 0.94), c = new T.Color();
-  tiles.count = m.c.length;
+  // With no readings there is no map yet.
+  tiles.count = m.n ? m.c.length : 0;
   m.c.forEach(([n, e, h, share], i) => {
     // Stand clear of sloping ground.
     const top = Math.max(h, ...[-1, 1].flatMap(a => [-1, 1].map(b => heightAt(n + a * m.side / 2, e + b * m.side / 2))));
@@ -290,7 +291,7 @@ function drawHunt(k) {
     return place(x, y, heightAt(x, y) + 3);
   });
   ring.begin();
-  for (let i = 0; i < 64; i++) ring.add(spots[i], spots[i + 1]);
+  for (let i = 0; i < 64 && m.n; i++) ring.add(spots[i], spots[i + 1]);
   ring.end();
   $('guess').hidden = false;
   const seen = about.jammers.length ? Math.min(...about.jammers.map(j => Math.hypot(j[0] - n, j[1] - e))) : 0;

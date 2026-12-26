@@ -57,6 +57,7 @@ python3 scripts/acceptance.py                                    # checks everyt
 | `18-swap-places` | Ten drones that all cross in one place |
 | `19-find-a-jammer` | Ten drones find a hidden jammer over open ground |
 | `20-jammer-canary-wharf` | The same among London towers. Needs its map |
+| `21-jammer-and-gps` | A hidden jammer that also blocks GPS |
 
 ## Watch in 3D
 
@@ -113,7 +114,40 @@ within 50 m.
 - **The city is much harder.** Buildings hide the jammer and break the mesh. There the drones are also too
   sure of themselves: with `cautious` and `bold`, the ring missed the jammer in 19 of 30 runs.
 
+These runs used version 0.4. A repeat of `bold` on open ground with version 0.5 gave 38 m, 18 found and
+0.3 lost, which is within the range that chance allows for 30 runs.
+
 Repeat it with `python3 analysis/compare_search.py`.
+
+### When it blocks GPS too
+
+```bash
+dronemesh run scenarios/21-jammer-and-gps.toml --view
+dronemesh run scenarios/21-jammer-and-gps.toml --view --set search.heed_gps=false    # drones that ignore it
+```
+
+Real ArduPilot (4.7.3) steers on for 8 seconds without GPS, then lands where it is. Simple drones copy that.
+So drones that watch for GPS jamming do four things: they measure it, add it to the shared map, turn back before it
+breaks their fix, and fly on if the fix returns while they are still landing.
+
+30 runs each on open ground, with the jammer at least 400 m from the launch site:
+
+| Method | Typical error | Within 50 m | Within 100 m | Average lost | At most 1 lost |
+| --- | --- | --- | --- | --- | --- |
+| `sweep` | 168 m | 2 | 8 | 6.8 | 0 |
+| `bold`, ignoring GPS jamming | 170 m | 2 | 7 | 7.3 | 0 |
+| `bold`, watching for it | 103 m | 9 | 15 | 1.2 | 21 |
+| `bold`, keeping further away (`search.gps_room_db=9`) | 111 m | 7 | 13 | 1.0 | 25 |
+
+- **Watching for it saves most of the drones.** But they cannot get close, so the jammer is harder to place than
+  one that leaves GPS alone.
+- In 17 of the 30 hiding places, some drones could not take off because GPS was jammed at the launch site.
+- Two drones collided in 2 of the 30 runs with each `bold` setting that watches for it. A drone landing without GPS can
+  drop through the heights that others fly at.
+
+`gps_power_dbm` under `[[jammers]]` turns this on, and `[gps]` holds how receivers behave. Those levels are typical
+figures, not measurements of one product. Drones without GPS only head back and land. They do not
+navigate by camera or by dead reckoning, which some real drones can.
 
 Place your own with `[[jammers]]`, giving `position`, `power_dbm` and on and off times. Leave `position` out
 to hide it. The settings under `[search]` in `crates/config/src/model.rs` cover the area, heights, time and risk. For
@@ -122,13 +156,13 @@ real autopilots, add `--set vehicles.0.kind=arducopter`.
 | File | Holds |
 | --- | --- |
 | `summary.json`, under `search` | Error, drones lost and time to find |
-| `jamming_map.csv` | Chance, expected noise and true noise for each square |
+| `jamming_map.csv` | Chance, expected noise and true noise for each square, in both bands |
 | `readings.csv` | Every reading |
 | `search_progress.csv` | The ground station's best guess over time |
 
 What it leaves out:
 
-- The jammer affects only the mesh. GPS still works, though many real jammers block it too.
+- It covers jamming, which drowns GPS out, but not spoofing, which feeds it a false position.
 - It assumes one jammer that does not move, and sends evenly in all directions.
 - Local signal bumps are random, 4 dB in size. That is an assumption, and it sets how close anyone can get.
 - Drones know their own position and carry the site map. Turn the map off with `search.know_the_map=false`.
